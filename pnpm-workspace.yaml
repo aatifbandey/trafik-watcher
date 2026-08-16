@@ -1,0 +1,11 @@
+packages:
+  - 'apps/*'
+allowBuilds:
+  ffmpeg-static: true
+  onnxruntime-node: true
+  sharp: true
+onlyBuiltDependencies:
+  - esbuild
+  - ffmpeg-static
+  - onnxruntime-node
+  - sharp

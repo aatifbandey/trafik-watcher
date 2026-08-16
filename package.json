@@ -1,0 +1,20 @@
+{
+  "name": "trafik-watcher",
+  "version": "1.0.0",
+  "private": true,
+  "author": "aatif bandey",
+  "description": "A simple traffic watcher application that monitors network traffic and provides real-time insights",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  
+  "devDependencies": {
+        "@types/node": "^26.1.2",
+        "tsx": "^4.23.10",
+        "typescript": "^7.0.2"
+    },
+    "packageManager": "pnpm@11.20.0",
+    "engines": {
+        "node": ">=22"
+    }
+}
