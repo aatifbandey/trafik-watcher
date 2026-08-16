@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,10 +19,19 @@ config({ path: path.resolve(__dirname, '../../../.env') });
 
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
 const FRAME_SAMPLE_COUNT = 5;
+const API_KEY = process.env.API_KEY ?? '';
 
 const app = new Hono();
 const visionService = new VisionService();
 const frameExtractorService = new FrameExtractorService();
+
+function isValidApiKey(provided: string | undefined): boolean {
+  if (!API_KEY || !provided) return false;
+  const expected = Buffer.from(API_KEY);
+  const actual = Buffer.from(provided);
+  if (expected.length !== actual.length) return false;
+  return timingSafeEqual(expected, actual);
+}
 
 async function processVideoUpload(upload: File) {
   const bytes = Buffer.from(await upload.arrayBuffer());
@@ -98,6 +107,14 @@ async function processVideoUpload(upload: File) {
 app.get('/health', (ctx) => ctx.json({ status: 'ok' }));
 
 app.post('/video-process/', async (ctx) => {
+  if (!API_KEY) {
+    return ctx.json({ message: 'Server is not configured with an API key.' }, 500);
+  }
+
+  if (!isValidApiKey(ctx.req.header('x-api-key'))) {
+    return ctx.json({ message: 'Unauthorized.' }, 401);
+  }
+
   const contentType = ctx.req.header('content-type') ?? '';
 
   if (!contentType.includes('multipart/form-data')) {
