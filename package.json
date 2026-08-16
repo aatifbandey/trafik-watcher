@@ -5,7 +5,7 @@
   "author": "aatif bandey",
   "description": "A simple traffic watcher application that monitors network traffic and provides real-time insights",
   "scripts": {
-    "start": "node src/index.js"
+    "start": "pnpm --filter web-api start"
   },
   
   "devDependencies": {

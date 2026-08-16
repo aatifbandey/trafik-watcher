@@ -95,6 +95,8 @@ async function processVideoUpload(upload: File) {
   }
 }
 
+app.get('/health', (ctx) => ctx.json({ status: 'ok' }));
+
 app.post('/video-process/', async (ctx) => {
   const contentType = ctx.req.header('content-type') ?? '';
 
@@ -141,9 +143,11 @@ app.post('/video-process/', async (ctx) => {
   });
 });
 
+const port = Number(process.env.PORT) || 3000;
+
 serve({
   fetch: app.fetch,
-  port: 3000,
+  port,
 }, (info) => {
   console.log(`Hono API listening on http://localhost:${info.port}`);
 });
