@@ -1,8 +1,9 @@
 [phases.setup]
-nixPkgs = ["nodejs_22"]
+# "pnpm" here pulls pnpm as its own Nix package (on PATH like nodejs_22 is), bypassing
+# Corepack entirely — Corepack's own pnpm.cjs bootstrap crashes on Railway's Nixpacks
+# image with ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING, and a plain `npm install -g pnpm`
+# doesn't persist across Nixpacks' separate RUN layers.
+nixPkgs = ["nodejs_22", "pnpm"]
 
 [phases.install]
-# Corepack's own pnpm.cjs bootstrap crashes under Railway's Nixpacks image
-# (ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING) regardless of Node version, so install
-# pnpm directly via npm instead of letting Nixpacks auto-shim it through Corepack.
-cmds = ["npm install -g pnpm@11.20.0", "pnpm install --frozen-lockfile"]
+cmds = ["pnpm install --frozen-lockfile"]
