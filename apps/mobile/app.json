@@ -1,0 +1,38 @@
+{
+  "expo": {
+    "name": "Trafik Watcher",
+    "slug": "trafik-watcher",
+    "scheme": "trafikwatcher",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.trafikwatcher.app"
+    },
+    "android": {
+      "package": "com.trafikwatcher.app",
+      "adaptiveIcon": {
+        "backgroundColor": "#0B1120",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Trafik Watcher uses the camera to record a short clip of a possible traffic violation.",
+          "recordAudioAndroid": false
+        }
+      ]
+    ]
+  }
+}

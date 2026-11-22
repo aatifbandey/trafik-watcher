@@ -1,0 +1,11 @@
+# This file exists to make apps/mobile its own pnpm root.
+#
+# Two reasons:
+#   1. Without it, pnpm climbs to the monorepo root, sees that apps/mobile is not a member
+#      of that workspace, and installs/prunes the ROOT tree instead of this one.
+#   2. Expo's CLI and Metro resolve modules by walking real directories, which breaks under
+#      pnpm's default symlinked layout — hence nodeLinker: hoisted.
+#
+# In pnpm 10+ `nodeLinker` is read from here, not from .npmrc.
+packages: []
+nodeLinker: hoisted

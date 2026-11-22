@@ -5,7 +5,11 @@
   "author": "aatif bandey",
   "description": "A simple traffic watcher application that monitors network traffic and provides real-time insights",
   "scripts": {
-    "start": "pnpm --filter web-api start"
+    "start": "pnpm --filter web-api start",
+    "api": "pnpm --filter web-api start",
+    "mobile": "pnpm --dir apps/mobile start",
+    "mobile:install": "pnpm --dir apps/mobile install",
+    "vision": "$HOME/.venvs/trafik-vision/bin/mlx_vlm.server --model mlx-community/Qwen2.5-VL-7B-Instruct-4bit --port 8080"
   },
   
   "devDependencies": {

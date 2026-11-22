@@ -1,4 +1,10 @@
 export type VisionProviderResult = {
+  /**
+   * True only when the model was reachable AND returned a parseable verdict. Every other
+   * outcome — unconfigured, network failure, non-JSON reply — leaves the helmet fields at
+   * their defaults, which must not be read as "no violation".
+   */
+  ok: boolean;
   human?: boolean;
   ridingVehicle?: boolean;
   helmet?: boolean;
@@ -43,10 +49,31 @@ function extractJson(content: string): Record<string, unknown> | null {
   }
 }
 
+// A locally hosted model on consumer hardware can take a long time over several images,
+// so this is generous — but it must exist. Without it a stalled provider holds the HTTP
+// request open forever, and the phone just sits on the progress spinner.
+const DEFAULT_TIMEOUT_MS = 180_000;
+
 export class VisionService {
-  private readonly apiUrl = process.env.VISION_API_URL ?? '';
-  private readonly token = process.env.VISION_API_TOKEN ?? '';
-  private readonly model = process.env.VISION_API_MODEL ?? 'Qwen/Qwen2.5-VL-72B-Instruct';
+  // Read per call rather than in field initialisers. Field initialisers run when this
+  // module is first imported, which can be before .env has been loaded, and would then
+  // cache empty strings for the lifetime of the process — indistinguishable from the
+  // provider genuinely not being configured.
+  private get apiUrl(): string {
+    return process.env.VISION_API_URL ?? '';
+  }
+
+  private get token(): string {
+    return process.env.VISION_API_TOKEN ?? '';
+  }
+
+  private get model(): string {
+    return process.env.VISION_API_MODEL ?? 'Qwen/Qwen2.5-VL-72B-Instruct';
+  }
+
+  private get timeoutMs(): number {
+    return Number(process.env.VISION_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS;
+  }
 
   async inspectFrames(frames: Buffer[]): Promise<VisionProviderResult> {
     const debug = {
@@ -58,12 +85,13 @@ export class VisionService {
 
     if (!this.apiUrl) {
       return {
+        ok: false,
         human: false,
         ridingVehicle: false,
         helmet: false,
         violation: false,
         confidence: 0,
-        analysis: 'Vision API is not configured. YOLO base detection only.',
+        analysis: 'Vision API is not configured, so no helmet check was performed.',
         debug,
       };
     }
@@ -92,11 +120,15 @@ export class VisionService {
       headers.Authorization = `Bearer ${this.token}`;
     }
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+
     try {
       const response = await fetch(this.apiUrl, {
         method: 'POST',
         headers,
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
 
       if (!response.ok) {
@@ -110,6 +142,7 @@ export class VisionService {
 
       if (!parsed) {
         return {
+          ok: false,
           human: false,
           ridingVehicle: false,
           helmet: false,
@@ -121,6 +154,7 @@ export class VisionService {
       }
 
       return {
+        ok: true,
         human: Boolean(parsed.human ?? false),
         ridingVehicle: Boolean(parsed.ridingVehicle ?? false),
         helmet: Boolean(parsed.helmet ?? false),
@@ -130,15 +164,22 @@ export class VisionService {
         debug,
       };
     } catch (error) {
+      const timedOut = error instanceof Error && error.name === 'AbortError';
       return {
+        ok: false,
         human: false,
         ridingVehicle: false,
         helmet: false,
         violation: false,
         confidence: 0,
-        analysis: `Vision API call failed: ${error instanceof Error ? error.message : 'unknown error'}`,
+        analysis: timedOut
+          ? `Vision model did not answer within ${Math.round(this.timeoutMs / 1000)}s. `
+            + 'A local model may need a smaller model, fewer frames, or a longer VISION_TIMEOUT_MS.'
+          : `Vision API call failed: ${error instanceof Error ? error.message : 'unknown error'}`,
         debug,
       };
+    } finally {
+      clearTimeout(timer);
     }
   }
 }

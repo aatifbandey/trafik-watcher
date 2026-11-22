@@ -1,2 +1,152 @@
-Use Ollama with a Qwen2.5-VL-capable model
-If you want a local model stack: install Ollama and run a Qwen2.5-VL-compatible model locally
+# Trafik Watcher
+
+Record a short clip of a traffic violation on your phone and have it checked for riders
+without a helmet.
+
+```
+apps/
+  web-api/   Hono API — YOLOv8n gate, then a vision model for the helmet call
+  mobile/    Expo React Native app — records 5-30s, extracts frames on-device, uploads them
+```
+
+## How a report flows
+
+1. The app records a clip of 5 to 30 seconds and pulls evenly spaced JPEG frames out of it
+   **on the phone** — a few hundred kilobytes instead of tens of megabytes. The frame count
+   scales with clip length, 3 to 12.
+2. `POST /frames` runs the local YOLOv8n model over each frame. If no frame holds both a
+   person and a vehicle, the request returns there and the vision model is never called.
+3. The frames YOLO *did* find a rider in are downscaled and up to `VISION_MAX_FRAMES` of
+   them (spread across the clip) go to the vision model in one request, which decides
+   whether a helmet is being worn.
+
+Known limitation: YOLOv8n letterboxes every frame into 640x640, so a very tall image loses
+a lot of detail — a 960x2133 test photo was detected as `person` but its motorcycle was
+missed, which gates the clip out as "no rider found". Portrait phone video (720x1280) is
+less extreme but affected by the same thing.
+
+## Running it
+
+**API** (needs `.env` at the repo root — see `.env.example`):
+
+```bash
+pnpm install          # installs apps/web-api only
+pnpm api              # binds 0.0.0.0:3000
+```
+
+**Mobile app** (installs separately — see `apps/mobile/README.md` for why):
+
+```bash
+pnpm mobile:install
+cd apps/mobile && cp .env.example .env   # point EXPO_PUBLIC_API_URL at your LAN IP
+pnpm mobile                              # then open in Expo Go on a real phone
+```
+
+## Deploying the API (Railway)
+
+`railway.json` and `nixpacks.toml` are already set up: Nixpacks build, `pnpm --filter web-api
+start`, health check on `/health`. The YOLO weights are committed, so there is nothing to
+fetch at build time. Only `apps/web-api` is a workspace member, so the mobile app is never
+installed or built on the server.
+
+Deploying is a `git push` once the service is connected to this repo. The part that is not
+automatic is the environment:
+
+| Variable | Value |
+| --- | --- |
+| `API_KEY` | A long random string. Not the same as any local one unless you make it so. |
+| `VISION_API_URL` | `https://openrouter.ai/api/v1/chat/completions` |
+| `VISION_API_TOKEN` | An OpenRouter key from openrouter.ai/keys |
+| `VISION_API_MODEL` | `qwen/qwen2.5-vl-72b-instruct` |
+| `VISION_MAX_FRAMES` | `6` |
+| `VISION_FRAME_MAX_PX` | `1024` |
+| `VISION_TIMEOUT_MS` | `90000` |
+
+Do **not** set `PORT` — Railway injects its own, and the app reads it.
+
+Then point the phone at the service: put its public URL in `EXPO_PUBLIC_API_URL` and the
+same `API_KEY` in `EXPO_PUBLIC_API_KEY` in `apps/mobile/.env`, and **restart Metro** —
+`EXPO_PUBLIC_*` values are inlined into the bundle at build time, so a Fast Refresh will
+keep using the old ones.
+
+A local MLX server cannot be used from the deployed API: `localhost:8080` on Railway is
+Railway, not your Mac. Local and deployed are separate `.env` setups, not one.
+
+## API routes
+
+| Route | Body | Notes |
+| --- | --- | --- |
+| `GET /health` | — | `{ "status": "ok" }` |
+| `POST /frames` | multipart, repeated `frames` field + optional `meta` JSON | What the mobile app uses. Max 12 frames, 2 MB each, 12 MB total. |
+| `POST /video-process/` | multipart, `file` field | Whole-video ingest; the server does the ffmpeg sampling. Max 2 MB, so not usable from a phone. |
+
+Both ingest routes require an `x-api-key` header matching `API_KEY`, and both return the
+same analysis shape:
+
+```json
+{
+  "human": true, "ridingVehicle": true, "helmet": false, "violation": true,
+  "confidence": 0.82, "analysis": "…", "debug": { }
+}
+```
+
+## Vision model
+
+`VISION_API_URL` expects an OpenAI-compatible `/chat/completions` endpoint that accepts
+image parts as base64 data URLs.
+
+If it is unset, the API still answers, but `helmetChecked` comes back `false` with the
+reason in `analysis`. The app shows that as "Helmet not checked" rather than "No
+violation" — an unconfigured server must not look like a clean road.
+
+### Hosted model (what the deployed API uses)
+
+OpenRouter serving `qwen/qwen2.5-vl-72b-instruct`, roughly $0.80/M input and $1.00/M
+output — about a third of a cent per report at the settings above. Frames leave the
+machine for this, which the local option below avoids.
+
+### Local model (Apple silicon)
+
+Runs entirely on the machine, nothing leaves it. Set up once:
+
+```bash
+/opt/anaconda3/bin/python3 -m venv ~/.venvs/trafik-vision   # any Python >= 3.10
+~/.venvs/trafik-vision/bin/pip install mlx-vlm==0.8.0
+pnpm vision      # downloads ~5.3GB of weights on first run, then serves :8080
+```
+
+Then in the repo-root `.env`:
+
+```
+VISION_API_URL=http://localhost:8080/v1/chat/completions
+VISION_API_MODEL=mlx-community/Qwen2.5-VL-7B-Instruct-4bit
+VISION_API_TOKEN=
+```
+
+Measured on an M4 / 16GB: roughly **16s per frame**, so ~64s for the default 4 frames.
+Cost is dominated by prefill over image patches, which is linear in both frame count and
+pixel area — hence the two knobs below.
+
+MLX was chosen over Ollama only because Ollama's binary is distributed from CDNs that can
+be extremely slow on some connections; the model registry itself is fast. Ollama works
+equally well if you can download it: point `VISION_API_URL` at
+`http://localhost:11434/v1/chat/completions` and set the model to `qwen2.5vl:7b`.
+
+### Tuning
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `VISION_MAX_FRAMES` | `4` | How many rider frames reach the vision model. |
+| `VISION_FRAME_MAX_PX` | `640` | Long-edge cap applied before sending. |
+| `VISION_TIMEOUT_MS` | `180000` | Abort the vision call after this long. |
+
+The defaults are sized for the local 7B model, where prefill over image patches is the
+whole cost. A hosted model is fast enough to afford more — `6` / `1024` on Railway, which
+is what actually improves the helmet call.
+
+## Not built yet
+
+- Nothing is persisted. No violation history, no stored evidence, no users.
+- Three-people-on-a-bike detection. YOLO already produces the person boxes needed for it.
+- The analysis is synchronous, so a request is held open for the whole model round trip.
+- One shared API key for every client; it ships inside the app bundle.

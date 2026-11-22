@@ -1,5 +1,10 @@
+# apps/mobile is deliberately NOT a workspace member. Expo's CLI breaks under pnpm's
+# strict symlinked node_modules (@expo/cli fails to resolve its own internal modules),
+# so the mobile app manages its own hoisted node_modules — it has its own
+# pnpm-workspace.yaml carrying `nodeLinker: hoisted`, which makes it a separate pnpm root.
+# (pnpm 10+ reads nodeLinker from pnpm-workspace.yaml, not .npmrc, where it is ignored.)
 packages:
-  - 'apps/*'
+  - 'apps/web-api'
 allowBuilds:
   esbuild: true
   ffmpeg-static: true
