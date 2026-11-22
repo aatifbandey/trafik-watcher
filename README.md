@@ -42,35 +42,85 @@ cd apps/mobile && cp .env.example .env   # point EXPO_PUBLIC_API_URL at your LAN
 pnpm mobile                              # then open in Expo Go on a real phone
 ```
 
-## Deploying the API (Railway)
+## Deploying the API (Google Cloud Run)
 
-`railway.json` and `nixpacks.toml` are already set up: Nixpacks build, `pnpm --filter web-api
-start`, health check on `/health`. The YOLO weights are committed, so there is nothing to
-fetch at build time. Only `apps/web-api` is a workspace member, so the mobile app is never
-installed or built on the server.
+`Dockerfile` builds the API image; only `apps/web-api` is installed, since the mobile app
+is not a workspace member. The YOLO weights are committed, so nothing is fetched at build
+time. The app already reads `PORT` and binds `0.0.0.0`, which is all Cloud Run requires.
 
-Deploying is a `git push` once the service is connected to this repo. The part that is not
-automatic is the environment:
+Cloud Run scales to zero, so an idle service costs nothing. It was chosen over the other
+free tiers because YOLOv8n inference is ~8.7 GFLOPs per frame and most free tiers cap CPU
+far below what that needs — Render's free instance is 0.1 vCPU, which would turn a
+six-frame clip into minutes of work.
 
-| Variable | Value |
-| --- | --- |
-| `API_KEY` | A long random string. Not the same as any local one unless you make it so. |
-| `VISION_API_URL` | `https://openrouter.ai/api/v1/chat/completions` |
-| `VISION_API_TOKEN` | An OpenRouter key from openrouter.ai/keys |
-| `VISION_API_MODEL` | `qwen/qwen2.5-vl-72b-instruct` |
-| `VISION_MAX_FRAMES` | `6` |
-| `VISION_FRAME_MAX_PX` | `1024` |
-| `VISION_TIMEOUT_MS` | `90000` |
+The gcloud CLI installs from a tarball without Homebrew:
+https://cloud.google.com/sdk/docs/install-sdk
 
-Do **not** set `PORT` — Railway injects its own, and the app reads it.
+```bash
+gcloud auth login
+gcloud config set project <PROJECT_ID>
+gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com
+```
 
-Then point the phone at the service: put its public URL in `EXPO_PUBLIC_API_URL` and the
-same `API_KEY` in `EXPO_PUBLIC_API_KEY` in `apps/mobile/.env`, and **restart Metro** —
-`EXPO_PUBLIC_*` values are inlined into the bundle at build time, so a Fast Refresh will
-keep using the old ones.
+Put the two secrets in Secret Manager rather than in the deploy command, where they would
+be visible in the console and in your shell history:
 
-A local MLX server cannot be used from the deployed API: `localhost:8080` on Railway is
-Railway, not your Mac. Local and deployed are separate `.env` setups, not one.
+```bash
+printf '%s' 'a-long-random-string'  | gcloud secrets create trafik-api-key   --data-file=-
+printf '%s' 'sk-or-v1-your-key'     | gcloud secrets create openrouter-token --data-file=-
+```
+
+Then deploy. `--source .` builds on Google's amd64 workers, which avoids the architecture
+trap described at the top of the `Dockerfile`:
+
+```bash
+gcloud run deploy trafik-watcher \
+  --source . \
+  --region us-central1 \
+  --allow-unauthenticated \
+  --cpu 2 --memory 2Gi \
+  --concurrency 4 --max-instances 3 --timeout 300 \
+  --set-secrets "API_KEY=trafik-api-key:latest,VISION_API_TOKEN=openrouter-token:latest" \
+  --set-env-vars "VISION_API_URL=https://openrouter.ai/api/v1/chat/completions,VISION_API_MODEL=qwen/qwen2.5-vl-72b-instruct,VISION_MAX_FRAMES=6,VISION_FRAME_MAX_PX=1024,VISION_TIMEOUT_MS=90000"
+```
+
+Why those flags:
+
+- **`--memory 2Gi`** — a six-frame request peaked at 680 MiB in the container, most of it
+  the loaded ONNX session rather than the frames. That is also why the 512 MB free tiers
+  elsewhere are not an option: the service would not survive its first request.
+- **`--concurrency 4`** — the default is 80. The 680 MiB baseline is shared, but each
+  in-flight request adds decoded frames and letterboxed tensors on top; eighty at once
+  would exhaust 2 GiB. Cloud Run adds instances instead, at no extra total cost, since it
+  bills CPU-seconds either way.
+- **`--max-instances 3`** — a hard ceiling on spend if something hammers the endpoint.
+- **`--timeout 300`** — the request is held open for the whole model round trip.
+- **`--allow-unauthenticated`** — the phone has no Google credentials; `API_KEY` is what
+  actually guards the ingest routes. `/health` stays open, which is what makes
+  `curl https://<url>/health` a useful first check.
+- **No `PORT`** — Cloud Run sets it and rejects a service that overrides it.
+
+Free tier: 180,000 vCPU-seconds a month. At `--cpu 2` that is ~25 hours of request time,
+so roughly 3,000 reports at 30s each. CPU is the binding limit, not memory or requests.
+The allowance is per billing account and is measured on `us-central1` rates.
+
+The image was verified before first deploy by building for `linux/amd64` and running it:
+it starts in ~12s, `/health` answers, `/frames` returns 401 without a key, and YOLO runs a
+real forward pass. Note that a local amd64 build on Apple silicon runs under emulation, so
+per-frame timings measured that way are roughly an order of magnitude slower than the same
+image on Cloud Run — use the `debug.yolo` figures from the deployed service, not local
+ones, when tuning `VISION_MAX_FRAMES`.
+
+Then point the phone at the service: put the `Service URL` gcloud prints in
+`EXPO_PUBLIC_API_URL` and the same `API_KEY` in `EXPO_PUBLIC_API_KEY` in
+`apps/mobile/.env`, and **restart Metro** — `EXPO_PUBLIC_*` values are inlined into the
+bundle at build time, so a Fast Refresh keeps using the old ones.
+
+A local MLX server cannot be reached from a deployed API: `localhost:8080` there is the
+container, not your Mac. Local and deployed are separate configurations, not one.
+
+`railway.json` and `nixpacks.toml` are still in the repo and still correct if you go back
+to Railway; Railway reads them and ignores the `Dockerfile`'s Cloud Run specifics.
 
 ## API routes
 

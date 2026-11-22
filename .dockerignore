@@ -1,0 +1,28 @@
+# Keep the build context small and the image free of host-specific or secret files.
+# Cloud Build uploads this whole directory, so anything not excluded here is sent.
+
+# Never ship secrets. .env is gitignored but would otherwise be uploaded, since the
+# build context is the working directory, not the git index.
+.env
+.env.*
+!.env.example
+
+# Installed on the host for a different architecture, and reinstalled in the image.
+node_modules
+**/node_modules
+.pnpm-store
+
+# The mobile app is not part of the API image and its node_modules is large.
+apps/mobile
+
+.git
+.gitignore
+.claude
+README.md
+
+# Railway's build config, kept in the repo but irrelevant to this image.
+railway.json
+nixpacks.toml
+
+Dockerfile
+.dockerignore
