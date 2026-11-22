@@ -81,7 +81,7 @@ gcloud run deploy trafik-watcher \
   --cpu 2 --memory 2Gi \
   --concurrency 4 --max-instances 3 --timeout 300 \
   --set-secrets "API_KEY=trafik-api-key:latest,VISION_API_TOKEN=openrouter-token:latest" \
-  --set-env-vars "VISION_API_URL=https://openrouter.ai/api/v1/chat/completions,VISION_API_MODEL=qwen/qwen2.5-vl-72b-instruct,VISION_MAX_FRAMES=6,VISION_FRAME_MAX_PX=1024,VISION_TIMEOUT_MS=90000"
+  --set-env-vars "VISION_API_URL=https://openrouter.ai/api/v1/chat/completions,VISION_API_MODEL=qwen/qwen3-vl-235b-a22b-instruct,VISION_MAX_FRAMES=6,VISION_FRAME_MAX_PX=1024,VISION_TIMEOUT_MS=90000"
 ```
 
 Why those flags:
@@ -151,9 +151,14 @@ violation" — an unconfigured server must not look like a clean road.
 
 ### Hosted model (what the deployed API uses)
 
-OpenRouter serving `qwen/qwen2.5-vl-72b-instruct`, roughly $0.80/M input and $1.00/M
-output — about a third of a cent per report at the settings above. Frames leave the
-machine for this, which the local option below avoids.
+OpenRouter serving `qwen/qwen3-vl-235b-a22b-instruct`: $0.21/M input, $1.90/M output,
+which works out near a tenth of a cent per report at the settings above. The cost is
+almost all input — six frames is a few thousand input tokens against roughly a hundred
+output tokens of JSON — so a model's input price is the one that matters here. That is
+why this is preferred over `qwen/qwen2.5-vl-72b-instruct` at $0.80/M input.
+
+There is currently no free Qwen-VL variant on OpenRouter, so the account needs credit.
+Frames leave the machine for this, which the local option below avoids.
 
 ### Local model (Apple silicon)
 
