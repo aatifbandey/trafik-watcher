@@ -14,6 +14,22 @@ export type ContentAnalysis = {
    * unless this is true.
    */
   helmetChecked: boolean;
+  /**
+   * People counted on a single two-wheeler, or null when nothing counted them — no rider
+   * was found, or the vision model never answered. Null is not zero: zero would assert an
+   * empty bike, which would clear an overloaded one.
+   */
+  personCount: number | null;
+  /** The legal limit this clip was judged against, so a client can explain the verdict. */
+  maxRiders: number;
+  /** True only when `personCount` is known and above `maxRiders`. */
+  overloaded: boolean;
+  /**
+   * Which rules were broken, as short machine-readable tags ('no-helmet', 'overloaded').
+   * Empty when `violation` is false. Two rules can fire on one clip, so a single boolean
+   * cannot say what was actually wrong.
+   */
+  violationReasons: string[];
   confidence: number;
   analysis: string;
   debug: Record<string, unknown>;
@@ -33,6 +49,14 @@ export type ContentAnalysis = {
  */
 const MAX_VISION_FRAMES = Number(process.env.VISION_MAX_FRAMES) || 4;
 const VISION_FRAME_MAX_PX = Number(process.env.VISION_FRAME_MAX_PX) || 640;
+
+/**
+ * How many people may legally share a two-wheeler. Above this is a violation.
+ *
+ * Env-tunable because the limit is jurisdictional, not technical — two is the common rule
+ * (rider plus one pillion), but it is not universal.
+ */
+const MAX_RIDERS = Number(process.env.MAX_RIDERS) || 2;
 
 const visionService = new VisionService();
 
@@ -81,13 +105,16 @@ async function shrinkForVision(frame: Buffer): Promise<Buffer> {
 export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> {
   const detectedLabels = new Set<string>();
   const riderFrames: Buffer[] = [];
+  let yoloPeopleOnTwoWheeler = 0;
 
   // Every frame is scored, rather than stopping at the first hit, because the frames a
   // rider appears in are exactly the ones worth showing the vision model.
   for (const frame of frames) {
-    const { found, labels } = await yoloService.hasPersonAndVehicle(frame);
+    const { riderFound, labels, peopleOnTwoWheeler } = await yoloService.inspectFrame(frame);
     labels.forEach((label) => detectedLabels.add(label));
-    if (found) riderFrames.push(frame);
+    if (riderFound) riderFrames.push(frame);
+    // Max rather than sum: the same riders reappear in consecutive frames of one clip.
+    yoloPeopleOnTwoWheeler = Math.max(yoloPeopleOnTwoWheeler, peopleOnTwoWheeler);
   }
 
   const yoloDebug = {
@@ -95,6 +122,11 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
     detectedLabels: Array.from(detectedLabels),
     riderVehicleDetected: riderFrames.length > 0,
     riderFrameCount: riderFrames.length,
+    // Reported for comparison only, never used to decide the verdict. Box overlap cannot
+    // tell a third rider from someone standing behind the bike, and occlusion makes it
+    // undercount, so a disagreement with the vision model's count is informative rather
+    // than a bug.
+    peopleOnTwoWheeler: yoloPeopleOnTwoWheeler,
   };
 
   if (riderFrames.length === 0) {
@@ -104,6 +136,10 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
       helmet: false,
       violation: false,
       helmetChecked: false,
+      personCount: null,
+      maxRiders: MAX_RIDERS,
+      overloaded: false,
+      violationReasons: [],
       confidence: 0,
       analysis: 'Local YOLO detection found no rider-on-vehicle in the sampled frames; vision model was not called.',
       debug: { yolo: yoloDebug },
@@ -121,16 +157,39 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
 
   const visionResult = await visionService.inspectFrames(visionFrames);
 
+  // Only trust a count that came back from a model that actually answered. Everything else
+  // stays null, which the client renders as "not checked" rather than as a cleared clip.
+  const personCount = visionResult.ok ? visionResult.personCount ?? null : null;
+  const overloaded = personCount !== null && personCount > MAX_RIDERS;
+
+  const noHelmet = visionResult.ok && (visionResult.violation ?? false);
+
+  const violationReasons: string[] = [];
+  if (noHelmet) violationReasons.push('no-helmet');
+  if (overloaded) violationReasons.push('overloaded');
+
   return {
     // YOLO already confirmed a rider-on-vehicle to get here, regardless of what the
     // (possibly unconfigured) vision model reports back for these two fields.
     human: true,
     ridingVehicle: true,
     helmet: visionResult.helmet ?? false,
-    violation: visionResult.violation ?? false,
+    // Either rule is sufficient on its own, and a clip can break both.
+    violation: violationReasons.length > 0,
     helmetChecked: visionResult.ok,
+    personCount,
+    maxRiders: MAX_RIDERS,
+    overloaded,
+    violationReasons,
     confidence: visionResult.confidence ?? 0,
-    analysis: visionResult.analysis ?? 'Vision API inspection complete.',
-    debug: { ...visionResult.debug, yolo: yoloDebug, vision: visionDebug },
+    analysis: overloaded
+      ? `${personCount} people on one two-wheeler, over the limit of ${MAX_RIDERS}. `
+        + `${visionResult.analysis ?? ''}`.trim()
+      : visionResult.analysis ?? 'Vision API inspection complete.',
+    debug: {
+      ...visionResult.debug,
+      yolo: yoloDebug,
+      vision: { ...visionDebug, personCountFromVision: visionResult.personCount ?? null },
+    },
   };
 }

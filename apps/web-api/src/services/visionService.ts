@@ -9,6 +9,12 @@ export type VisionProviderResult = {
   ridingVehicle?: boolean;
   helmet?: boolean;
   violation?: boolean;
+  /**
+   * People sharing one two-wheeler, as judged across all the frames. Undefined when the
+   * model was not reached or gave no usable number — never silently 0, which would read as
+   * "an empty bike" and could clear an overloaded one.
+   */
+  personCount?: number;
   confidence?: number;
   analysis?: string;
   debug?: {
@@ -29,12 +35,19 @@ type ChatCompletionsPayload = {
 };
 
 const PROMPT = 'These are sample frames from a video clip that a local YOLO model already flagged '
-  + 'as containing a person riding a vehicle (motorcycle, bicycle, car, bus, or truck). Reason across '
-  + 'all frames about whether the rider is wearing a helmet. Respond with JSON only (no markdown, no '
-  + 'commentary), matching exactly this shape: '
-  + '{"human": boolean, "ridingVehicle": boolean, "helmet": boolean, "violation": boolean, '
-  + '"confidence": number between 0 and 1, "analysis": string}. "violation" is true only when a rider '
-  + 'is clearly on a vehicle without a helmet.';
+  + 'as containing a person riding a vehicle (motorcycle, bicycle, car, bus, or truck). The frames are '
+  + 'from one clip, so the same vehicle usually appears in several of them. Reason across all frames '
+  + 'about two things: whether the rider is wearing a helmet, and how many people are riding on a '
+  + 'single two-wheeler. Respond with JSON only (no markdown, no commentary), matching exactly this '
+  + 'shape: {"human": boolean, "ridingVehicle": boolean, "helmet": boolean, "personCount": integer, '
+  + '"violation": boolean, "confidence": number between 0 and 1, "analysis": string}. '
+  + '"helmet" is true only if every rider you can see is wearing one. '
+  + '"personCount" is the largest number of people you can see on one two-wheeler in any single frame '
+  + '— count the same riders once, not once per frame, and do not count pedestrians or people on other '
+  + 'vehicles. Use 0 if no two-wheeler is present. '
+  + '"violation" is true when a rider is clearly on a vehicle without a helmet. Overloading is judged '
+  + 'from personCount by the caller, so do not factor it into "violation" yourself. '
+  + 'Mention in "analysis" how many riders you counted and how sure you are of that count.';
 
 function extractJson(content: string): Record<string, unknown> | null {
   const fenced = content.match(/```(?:json)?\s*([\s\S]*?)```/i);
@@ -153,12 +166,19 @@ export class VisionService {
         };
       }
 
+      // Left undefined unless the model returned a finite, non-negative number. A model
+      // that omits the field or answers "a few" must not be read as a count of zero.
+      const rawCount = Number(parsed.personCount);
+      const personCount =
+        Number.isFinite(rawCount) && rawCount >= 0 ? Math.round(rawCount) : undefined;
+
       return {
         ok: true,
         human: Boolean(parsed.human ?? false),
         ridingVehicle: Boolean(parsed.ridingVehicle ?? false),
         helmet: Boolean(parsed.helmet ?? false),
         violation: Boolean(parsed.violation ?? false),
+        personCount,
         confidence: Number(parsed.confidence ?? 0),
         analysis: String(parsed.analysis ?? 'Vision API returned a JSON answer.'),
         debug,

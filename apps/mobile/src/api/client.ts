@@ -16,6 +16,16 @@ export type ViolationReport = {
    * tell the user the road was clean when nothing was actually checked.
    */
   helmetChecked: boolean;
+  /**
+   * People counted on one two-wheeler, or null when nothing counted them. Null is not
+   * zero — render it as unknown, never as "nobody on the bike".
+   */
+  personCount: number | null;
+  /** The rider limit the server judged this clip against. */
+  maxRiders: number;
+  overloaded: boolean;
+  /** Which rules were broken: 'no-helmet', 'overloaded'. Both can appear at once. */
+  violationReasons: string[];
   confidence: number;
   analysis: string;
   source?: string;

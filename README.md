@@ -1,11 +1,11 @@
 # Trafik Watcher
 
-Record a short clip of a traffic violation on your phone and have it checked for riders
-without a helmet.
+Record a short clip of a traffic violation on your phone and have it checked for two
+things: a rider without a helmet, and more than two people on one two-wheeler.
 
 ```
 apps/
-  web-api/   Hono API — YOLOv8n gate, then a vision model for the helmet call
+  web-api/   Hono API — YOLOv8n gate, then a vision model for the helmet and rider count
   mobile/    Expo React Native app — records 5-30s, extracts frames on-device, uploads them
 ```
 
@@ -17,8 +17,27 @@ apps/
 2. `POST /frames` runs the local YOLOv8n model over each frame. If no frame holds both a
    person and a vehicle, the request returns there and the vision model is never called.
 3. The frames YOLO *did* find a rider in are downscaled and up to `VISION_MAX_FRAMES` of
-   them (spread across the clip) go to the vision model in one request, which decides
-   whether a helmet is being worn.
+   them (spread across the clip) go to the vision model in one request, which answers both
+   questions at once: is a helmet being worn, and how many people are on the two-wheeler.
+4. A clip is a violation if either rule is broken. `violationReasons` says which — it can
+   hold both.
+
+### Who counts the riders
+
+The vision model does, not YOLO. YOLO already produces person boxes, and
+`debug.yolo.peopleOnTwoWheeler` reports how many of them overlap a motorcycle or bicycle
+box — but that number is only a cross-check and never decides a verdict. Box overlap
+cannot tell a third rider from a pedestrian standing behind the machine, and riders occlude
+each other, so it both over- and under-counts. Accusing someone on that basis is worse than
+reporting the count as unknown.
+
+So `personCount` is `null` whenever the vision model did not answer, and `null` is not `0`:
+zero would assert an empty bike and could clear an overloaded one. The app renders null as
+`—`.
+
+Only `motorcycle` and `bicycle` count for this rule. Three people in a car is not a
+violation, which is why the overloading check uses a narrower class list
+(`TWO_WHEELER_CLASSES`) than the rider gate (`VEHICLE_CLASSES`).
 
 Known limitation: YOLOv8n letterboxes every frame into 640x640, so a very tall image loses
 a lot of detail — a 960x2133 test photo was detected as `person` but its motorcycle was
@@ -32,6 +51,7 @@ less extreme but affected by the same thing.
 ```bash
 pnpm install          # installs apps/web-api only
 pnpm api              # binds 0.0.0.0:3000
+pnpm vision  # run vision server
 ```
 
 **Mobile app** (installs separately — see `apps/mobile/README.md` for why):
@@ -135,19 +155,25 @@ same analysis shape:
 
 ```json
 {
-  "human": true, "ridingVehicle": true, "helmet": false, "violation": true,
+  "human": true, "ridingVehicle": true, "helmet": false, "helmetChecked": true,
+  "personCount": 3, "maxRiders": 2, "overloaded": true,
+  "violation": true, "violationReasons": ["no-helmet", "overloaded"],
   "confidence": 0.82, "analysis": "…", "debug": { }
 }
 ```
+
+`violation` is the OR of the rules; `violationReasons` is why. `personCount` is `null` and
+`helmetChecked` is `false` when the vision model did not answer — in that case `violation:
+false` means "not checked", not "clean".
 
 ## Vision model
 
 `VISION_API_URL` expects an OpenAI-compatible `/chat/completions` endpoint that accepts
 image parts as base64 data URLs.
 
-If it is unset, the API still answers, but `helmetChecked` comes back `false` with the
-reason in `analysis`. The app shows that as "Helmet not checked" rather than "No
-violation" — an unconfigured server must not look like a clean road.
+If it is unset, the API still answers, but `helmetChecked` comes back `false` and
+`personCount` `null`, with the reason in `analysis`. The app shows that as "Not checked"
+rather than "No violation" — an unconfigured server must not look like a clean road.
 
 ### Hosted model (what the deployed API uses)
 
@@ -194,14 +220,17 @@ equally well if you can download it: point `VISION_API_URL` at
 | `VISION_MAX_FRAMES` | `4` | How many rider frames reach the vision model. |
 | `VISION_FRAME_MAX_PX` | `640` | Long-edge cap applied before sending. |
 | `VISION_TIMEOUT_MS` | `180000` | Abort the vision call after this long. |
+| `MAX_RIDERS` | `2` | People allowed on one two-wheeler. Above this is a violation. |
 
-The defaults are sized for the local 7B model, where prefill over image patches is the
-whole cost. A hosted model is fast enough to afford more — `6` / `1024` on Railway, which
-is what actually improves the helmet call.
+The vision defaults are sized for the local 7B model, where prefill over image patches is
+the whole cost. A hosted model is fast enough to afford more — `6` / `1024` on Cloud Run,
+which is what actually improves both the helmet call and the rider count.
+
+`MAX_RIDERS` is tunable because the limit is jurisdictional, not technical: rider plus one
+pillion is the common rule, but not a universal one.
 
 ## Not built yet
 
 - Nothing is persisted. No violation history, no stored evidence, no users.
-- Three-people-on-a-bike detection. YOLO already produces the person boxes needed for it.
 - The analysis is synchronous, so a request is held open for the whole model round trip.
 - One shared API key for every client; it ships inside the app bundle.

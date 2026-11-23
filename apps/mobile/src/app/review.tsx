@@ -90,7 +90,7 @@ export default function ReviewScreen() {
       {phase.kind === 'uploading' && (
         <Busy
           title="Checking for violations"
-          detail={`${frames.length} frames sent. Looking for a rider on a vehicle, then for a helmet.`}
+          detail={`${frames.length} frames sent. Looking for a rider on a vehicle, then for a helmet and how many people are on it.`}
         />
       )}
 
@@ -148,19 +148,49 @@ function Busy({ title, detail }: { title: string; detail: string }) {
   );
 }
 
+/** Headline and explanation for a clip that broke at least one rule. */
+function violationOutcome(report: ViolationReport) {
+  const reasons = report.violationReasons ?? [];
+  const noHelmet = reasons.includes('no-helmet');
+  const overloaded = reasons.includes('overloaded');
+  const riders = report.personCount;
+
+  // Named separately rather than joined from a list, because a clip breaking both rules is
+  // the worst case and should not read like a single infraction.
+  if (noHelmet && overloaded) {
+    return {
+      headline: 'Two violations',
+      tone: colors.danger,
+      blurb:
+        `${riders} people on one two-wheeler, over the limit of ${report.maxRiders}, `
+        + 'and at least one rider is not wearing a helmet.',
+    };
+  }
+
+  if (overloaded) {
+    return {
+      headline: 'Too many riders',
+      tone: colors.danger,
+      blurb: `${riders} people are on one two-wheeler. The limit is ${report.maxRiders}.`,
+    };
+  }
+
+  return {
+    headline: 'No helmet',
+    tone: colors.danger,
+    blurb: 'A rider appears to be on a vehicle without a helmet.',
+  };
+}
+
 function Verdict({ report }: { report: ViolationReport }) {
-  // Three outcomes have to stay distinct, because collapsing any two of them tells the
+  // These outcomes have to stay distinct, because collapsing any two of them tells the
   // user something false: a clip with nobody in it, a rider who was checked and cleared,
-  // and a rider the helmet model never got to look at.
+  // and a rider the vision model never got to look at.
   const noRider = !report.ridingVehicle;
   const unchecked = report.ridingVehicle && !report.helmetChecked;
 
   const outcome = report.violation
-    ? {
-        headline: 'Violation detected',
-        tone: colors.danger,
-        blurb: 'A rider appears to be on a vehicle without a helmet.',
-      }
+    ? violationOutcome(report)
     : noRider
       ? {
           headline: 'No rider found',
@@ -169,15 +199,19 @@ function Verdict({ report }: { report: ViolationReport }) {
         }
       : unchecked
         ? {
-            headline: 'Helmet not checked',
+            headline: 'Not checked',
             tone: colors.warning,
             blurb:
-              'A rider was found, but the helmet model could not be reached — so this clip has not been cleared.',
+              'A rider was found, but the vision model could not be reached — so neither the '
+              + 'helmet nor the number of riders was checked, and this clip has not been cleared.',
           }
         : {
             headline: 'No violation',
             tone: colors.success,
-            blurb: 'A rider was found and appears to be wearing a helmet.',
+            blurb:
+              `Everyone appears to be wearing a helmet, and ${report.personCount ?? 0} `
+              + `${report.personCount === 1 ? 'person is' : 'people are'} on the two-wheeler, `
+              + `within the limit of ${report.maxRiders}.`,
           };
 
   return (
@@ -191,6 +225,17 @@ function Verdict({ report }: { report: ViolationReport }) {
 
       <View style={styles.factRow}>
         <Fact label="Rider" value={report.ridingVehicle ? 'Yes' : 'No'} />
+        <Fact
+          label="On the bike"
+          // null means nothing counted, which is not the same as counting zero — showing
+          // "0" here would claim an empty bike.
+          value={
+            report.personCount === null || report.personCount === undefined
+              ? '—'
+              : `${report.personCount} / ${report.maxRiders}`
+          }
+          tone={report.overloaded ? colors.danger : undefined}
+        />
         <Fact label="Helmet" value={report.helmetChecked ? (report.helmet ? 'Yes' : 'No') : '—'} />
         <Fact
           label="Confidence"
@@ -206,11 +251,11 @@ function Verdict({ report }: { report: ViolationReport }) {
   );
 }
 
-function Fact({ label, value }: { label: string; value: string }) {
+function Fact({ label, value, tone }: { label: string; value: string; tone?: string }) {
   return (
     <View style={styles.fact}>
       <Text style={styles.factLabel}>{label}</Text>
-      <Text style={styles.factValue}>{value}</Text>
+      <Text style={[styles.factValue, tone ? { color: tone } : null]}>{value}</Text>
     </View>
   );
 }
@@ -239,9 +284,12 @@ const styles = StyleSheet.create({
   verdictHeadline: { fontSize: 22, fontWeight: '800' },
   verdictBlurb: { color: colors.text, fontSize: 14, lineHeight: 21 },
 
-  factRow: { flexDirection: 'row', gap: spacing.sm },
+  // Wraps rather than squeezing four tiles across a phone: at three-ish tiles the values
+  // start truncating, so they fall into a second row instead.
+  factRow: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
   fact: {
-    flex: 1,
+    flexBasis: '47%',
+    flexGrow: 1,
     backgroundColor: colors.surfaceAlt,
     borderRadius: radius.sm,
     padding: spacing.md,

@@ -27,7 +27,38 @@ const COCO_CLASSES = [
 export const PERSON_CLASS = 'person';
 export const VEHICLE_CLASSES = new Set(['motorcycle', 'bicycle', 'car', 'bus', 'truck']);
 
+/**
+ * The only vehicles an overloading rule can be about. Deliberately narrower than
+ * VEHICLE_CLASSES: three people in a car is not a violation, and counting them as one
+ * would make the rule nonsense.
+ */
+export const TWO_WHEELER_CLASSES = new Set(['motorcycle', 'bicycle']);
+
+/**
+ * How much of a person's box must fall inside a two-wheeler's box to call them a rider.
+ *
+ * A rider straddles the machine, so typically only their lower half overlaps it — hence a
+ * fraction well below half. The threshold is deliberately lenient because this count is
+ * reported as a cross-check rather than used to decide a violation; the vision model makes
+ * that call, since it can distinguish a third rider from a pedestrian standing behind.
+ */
+const RIDER_OVERLAP_THRESHOLD = 0.15;
+
 type Box = [number, number, number, number];
+
+export type FrameInspection = {
+  /** Distinct class labels present in the frame. */
+  labels: string[];
+  /** A person and some vehicle were both found — the gate for asking about a helmet. */
+  riderFound: boolean;
+  /**
+   * The most people found sharing a single two-wheeler in this frame.
+   *
+   * Per-vehicle rather than a frame total: two bikes each carrying one rider is not an
+   * overloaded bike, and summing them would report it as one.
+   */
+  peopleOnTwoWheeler: number;
+};
 
 type Detection = {
   className: string;
@@ -39,10 +70,37 @@ export class YoloService {
   private sessionPromise: Promise<ort.InferenceSession> | null = null;
 
   async hasPersonAndVehicle(imageBuffer: Buffer): Promise<{ found: boolean; labels: string[] }> {
+    const { labels, riderFound } = await this.inspectFrame(imageBuffer);
+    return { found: riderFound, labels };
+  }
+
+  /**
+   * One detection pass, answering both questions the analysis needs: whether there is a
+   * rider at all, and how many people share a two-wheeler.
+   *
+   * Both come from the same forward pass. Running detection twice would double the
+   * expensive part of the request for no new information.
+   */
+  async inspectFrame(imageBuffer: Buffer): Promise<FrameInspection> {
     const detections = await this.detectFrame(imageBuffer);
     const labels = Array.from(new Set(detections.map((detection) => detection.className)));
-    const found = labels.includes(PERSON_CLASS) && labels.some((label) => VEHICLE_CLASSES.has(label));
-    return { found, labels };
+    const riderFound =
+      labels.includes(PERSON_CLASS) && labels.some((label) => VEHICLE_CLASSES.has(label));
+
+    const people = detections.filter((detection) => detection.className === PERSON_CLASS);
+    const twoWheelers = detections.filter((detection) =>
+      TWO_WHEELER_CLASSES.has(detection.className),
+    );
+
+    let peopleOnTwoWheeler = 0;
+    for (const vehicle of twoWheelers) {
+      const riders = people.filter(
+        (person) => this.overlapFraction(person.box, vehicle.box) >= RIDER_OVERLAP_THRESHOLD,
+      ).length;
+      peopleOnTwoWheeler = Math.max(peopleOnTwoWheeler, riders);
+    }
+
+    return { labels, riderFound, peopleOnTwoWheeler };
   }
 
   async detectFrame(imageBuffer: Buffer): Promise<Detection[]> {
@@ -169,6 +227,26 @@ export class YoloService {
     }
 
     return kept;
+  }
+
+  /**
+   * How much of `inner` lies inside `outer`, as a fraction of `inner`'s own area.
+   *
+   * Not IoU, which is the wrong measure here. A rider's box is tall and a motorcycle's is
+   * short and wide, so the union is dominated by the rider even when they are plainly
+   * astride it — IoU would read low for an obvious rider. Asking what share of the person
+   * falls on the vehicle is the question actually being asked.
+   */
+  private overlapFraction(inner: Box, outer: Box): number {
+    const interX1 = Math.max(inner[0], outer[0]);
+    const interY1 = Math.max(inner[1], outer[1]);
+    const interX2 = Math.min(inner[2], outer[2]);
+    const interY2 = Math.min(inner[3], outer[3]);
+
+    const interArea = Math.max(0, interX2 - interX1) * Math.max(0, interY2 - interY1);
+    const innerArea = Math.max(0, inner[2] - inner[0]) * Math.max(0, inner[3] - inner[1]);
+
+    return innerArea > 0 ? interArea / innerArea : 0;
   }
 
   private iou(a: Box, b: Box): number {
