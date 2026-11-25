@@ -24,6 +24,17 @@ export type ViolationReport = {
   /** The rider limit the server judged this clip against. */
   maxRiders: number;
   overloaded: boolean;
+  /**
+   * The vehicle's licence plate, or null when it was not legible. Never a partial read —
+   * the server throws away anything it is not sure of, so this is safe to display as-is,
+   * and null must render as "not readable" rather than as a blank plate.
+   */
+  plate: string | null;
+  /**
+   * True when a plate was offered by the model but the server refused it as unreliable, as
+   * opposed to no plate being visible at all. The rejected text is deliberately not sent.
+   */
+  plateDiscarded: boolean;
   /** Which rules were broken: 'no-helmet', 'overloaded'. Both can appear at once. */
   violationReasons: string[];
   confidence: number;
@@ -38,6 +49,12 @@ export type ReportMeta = {
   capturedAt: string;
   durationMs: number;
   frameTimesMs: number[];
+  /**
+   * Camera zoom the clip was shot at, 0..1 as a fraction of the device maximum. Echoed
+   * into the server's debug output because digital zoom crops the frame, so it is the
+   * first thing to check when a plate came back unreadable.
+   */
+  zoom: number;
 };
 
 // EXPO_PUBLIC_* values are inlined into the JS bundle at build time, which means anything

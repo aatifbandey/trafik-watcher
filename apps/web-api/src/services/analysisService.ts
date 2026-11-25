@@ -1,6 +1,6 @@
 import sharp from 'sharp';
 import { VisionService } from './visionService.js';
-import { PERSON_CLASS, yoloService } from './yoloService.js';
+import { PERSON_CLASS, yoloService, type Box } from './yoloService.js';
 
 export type ContentAnalysis = {
   human: boolean;
@@ -24,6 +24,22 @@ export type ContentAnalysis = {
   maxRiders: number;
   /** True only when `personCount` is known and above `maxRiders`. */
   overloaded: boolean;
+  /**
+   * The vehicle's licence plate, or null when it was not read — no rider was found, the
+   * vision model never answered, or the plate was not legible in any frame. Identifying
+   * information only: it never affects `violation`, because which vehicle it is has no
+   * bearing on whether a rule was broken.
+   */
+  plate: string | null;
+  /**
+   * True when the model did offer a plate and the server refused it as untrustworthy.
+   *
+   * A flag rather than the string itself: the rejected text stays in server logs and
+   * `debug`, because putting it in the response would end up on screen, which is the exact
+   * thing refusing it was meant to prevent. It exists so "no plate was visible" and "a
+   * reading was discarded" can be told apart — different problems with different fixes.
+   */
+  plateDiscarded: boolean;
   /**
    * Which rules were broken, as short machine-readable tags ('no-helmet', 'overloaded').
    * Empty when `violation` is false. Two rules can fire on one clip, so a single boolean
@@ -58,6 +74,30 @@ const VISION_FRAME_MAX_PX = Number(process.env.VISION_FRAME_MAX_PX) || 640;
  */
 const MAX_RIDERS = Number(process.env.MAX_RIDERS) || 2;
 
+/**
+ * Crop each frame to the vehicle and its riders before sending it to the vision model.
+ *
+ * This is the highest-leverage knob for reading a number plate, and it is close to free.
+ * The frame is resized to the same `VISION_FRAME_MAX_PX` either way, so the token cost is
+ * unchanged — what changes is what those pixels are spent on. A rider occupying a fifth of
+ * the frame gets roughly five times the linear resolution when the sky and tarmac are
+ * dropped, and a plate is exactly the kind of fine, high-frequency detail that either
+ * survives that or is unreadable.
+ *
+ * Opt-out rather than opt-in because the crop is strictly more signal per token for every
+ * question asked here, not just the plate. Set to `0` to send whole frames.
+ */
+const CROP_TO_SUBJECT = process.env.VISION_CROP_TO_SUBJECT !== '0';
+
+/**
+ * Padding around the subject box, as a fraction of its own size.
+ *
+ * YOLO boxes sit tight against the object, and a plate is at the very bottom edge of a
+ * motorcycle — the part most likely to be clipped off. The margin also covers the box
+ * being slightly wrong, which costs a few pixels of resolution rather than the plate.
+ */
+const SUBJECT_PADDING = 0.2;
+
 const visionService = new VisionService();
 
 /**
@@ -77,18 +117,78 @@ function pickSpread<T>(items: T[], count: number): T[] {
   return picked;
 }
 
-/** Shrink a frame to cut vision-model prefill cost. Aspect ratio is preserved. */
-async function shrinkForVision(frame: Buffer): Promise<Buffer> {
-  return sharp(frame)
-    // Honour any EXIF orientation before resizing, so a portrait phone frame is not
-    // handed to the model on its side.
-    .rotate()
+/**
+ * Prepare one frame for the vision model: crop to the subject where we know where it is,
+ * then shrink to the token budget.
+ *
+ * Returns whether it actually cropped, because a crop that silently did not happen is the
+ * difference between "the plate was unreadable" and "we never zoomed in".
+ */
+export async function prepareForVision(
+  frame: Buffer,
+  subjectBox: Box | null,
+): Promise<{ buffer: Buffer; cropped: boolean }> {
+  // Orientation is applied first and the result re-read, because EXIF rotation changes
+  // which axis is which. YOLO's boxes come from an already-rotated decode, so cropping
+  // against the unrotated buffer would cut out the wrong region on any portrait frame.
+  const upright = await sharp(frame).rotate().toBuffer();
+
+  const region = subjectBox ? await cropRegion(upright, subjectBox) : null;
+  const pipeline = sharp(upright);
+
+  if (region) {
+    pipeline.extract(region);
+  }
+
+  const buffer = await pipeline
     .resize(VISION_FRAME_MAX_PX, VISION_FRAME_MAX_PX, {
       fit: 'inside',
-      withoutEnlargement: true,
+      // Deliberately allowed to enlarge a crop. The output is capped at the same long edge
+      // either way, so this costs no extra tokens, and letting a small crop fill that cap
+      // is the entire point — glyphs on a plate have to span enough patches to be read.
+      withoutEnlargement: !region,
     })
     .jpeg({ quality: 80 })
     .toBuffer();
+
+  return { buffer, cropped: region !== null };
+}
+
+/**
+ * Turn a subject box into a padded, in-bounds crop region, or null if cropping is pointless.
+ */
+async function cropRegion(
+  upright: Buffer,
+  subjectBox: Box,
+): Promise<{ left: number; top: number; width: number; height: number } | null> {
+  if (!CROP_TO_SUBJECT) return null;
+
+  const { width: frameWidth, height: frameHeight } = await sharp(upright).metadata();
+  if (!frameWidth || !frameHeight) return null;
+
+  const [x1, y1, x2, y2] = subjectBox;
+  const boxWidth = x2 - x1;
+  const boxHeight = y2 - y1;
+  if (boxWidth <= 0 || boxHeight <= 0) return null;
+
+  const padX = boxWidth * SUBJECT_PADDING;
+  const padY = boxHeight * SUBJECT_PADDING;
+
+  const left = Math.max(0, Math.floor(x1 - padX));
+  const top = Math.max(0, Math.floor(y1 - padY));
+  const right = Math.min(frameWidth, Math.ceil(x2 + padX));
+  const bottom = Math.min(frameHeight, Math.ceil(y2 + padY));
+
+  const width = right - left;
+  const height = bottom - top;
+
+  if (width <= 0 || height <= 0) return null;
+
+  // A subject already filling the frame means there was no sky and tarmac to drop, so the
+  // crop would gain nothing and only risk clipping something at an edge.
+  if (width >= frameWidth * 0.9 && height >= frameHeight * 0.9) return null;
+
+  return { left, top, width, height };
 }
 
 /**
@@ -104,15 +204,18 @@ async function shrinkForVision(frame: Buffer): Promise<Buffer> {
  */
 export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> {
   const detectedLabels = new Set<string>();
-  const riderFrames: Buffer[] = [];
+  // The subject box travels with its own frame: boxes are in that frame's pixel
+  // coordinates, so pairing one with a different frame would crop the wrong region.
+  const riderFrames: Array<{ frame: Buffer; subjectBox: Box | null }> = [];
   let yoloPeopleOnTwoWheeler = 0;
 
   // Every frame is scored, rather than stopping at the first hit, because the frames a
   // rider appears in are exactly the ones worth showing the vision model.
   for (const frame of frames) {
-    const { riderFound, labels, peopleOnTwoWheeler } = await yoloService.inspectFrame(frame);
+    const { riderFound, labels, peopleOnTwoWheeler, subjectBox } =
+      await yoloService.inspectFrame(frame);
     labels.forEach((label) => detectedLabels.add(label));
-    if (riderFound) riderFrames.push(frame);
+    if (riderFound) riderFrames.push({ frame, subjectBox });
     // Max rather than sum: the same riders reappear in consecutive frames of one clip.
     yoloPeopleOnTwoWheeler = Math.max(yoloPeopleOnTwoWheeler, peopleOnTwoWheeler);
   }
@@ -139,6 +242,8 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
       personCount: null,
       maxRiders: MAX_RIDERS,
       overloaded: false,
+      plate: null,
+      plateDiscarded: false,
       violationReasons: [],
       confidence: 0,
       analysis: 'Local YOLO detection found no rider-on-vehicle in the sampled frames; vision model was not called.',
@@ -147,12 +252,20 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
   }
 
   const selected = pickSpread(riderFrames, MAX_VISION_FRAMES);
-  const visionFrames = await Promise.all(selected.map(shrinkForVision));
+  const prepared = await Promise.all(
+    selected.map((entry) => prepareForVision(entry.frame, entry.subjectBox)),
+  );
+  const visionFrames = prepared.map((entry) => entry.buffer);
+  const croppedCount = prepared.filter((entry) => entry.cropped).length;
 
   const visionDebug = {
     framesSentToVision: visionFrames.length,
     frameMaxPx: VISION_FRAME_MAX_PX,
     bytesSentToVision: visionFrames.reduce((sum, frame) => sum + frame.length, 0),
+    // How many were actually cropped to the vehicle. Below framesSentToVision means YOLO
+    // found a rider but no vehicle box to crop to, or the subject already filled the frame.
+    croppedToSubject: croppedCount,
+    cropEnabled: CROP_TO_SUBJECT,
   };
 
   const visionResult = await visionService.inspectFrames(visionFrames);
@@ -162,11 +275,28 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
   const personCount = visionResult.ok ? visionResult.personCount ?? null : null;
   const overloaded = personCount !== null && personCount > MAX_RIDERS;
 
+  // Same rule as the count: a plate is only worth reporting if a model that answered gave
+  // it. Anything else is null, which the client shows as "not readable".
+  const plate = visionResult.ok ? visionResult.plate ?? null : null;
+  const plateDiscarded = plate === null && Boolean(visionResult.debug?.plateRejected);
+
   const noHelmet = visionResult.ok && (visionResult.violation ?? false);
 
   const violationReasons: string[] = [];
   if (noHelmet) violationReasons.push('no-helmet');
   if (overloaded) violationReasons.push('overloaded');
+
+  // Logged because none of this reaches the app, and "Not readable" on the phone has
+  // several very different causes: no plate offered, one offered and rejected as a guess,
+  // or frames that were never cropped. Only the server can tell them apart.
+  console.log(
+    `vision: plate=${plate ?? 'none'}`
+      + (visionResult.debug?.plateRejected ? ` rejected="${visionResult.debug.plateRejected}"` : '')
+      + ` riders=${personCount ?? 'unknown'}`
+      + ` helmet=${visionResult.ok ? String(visionResult.helmet) : 'unchecked'}`
+      + ` frames=${visionFrames.length}@${VISION_FRAME_MAX_PX}px`
+      + ` cropped=${croppedCount}/${visionFrames.length}`,
+  );
 
   return {
     // YOLO already confirmed a rider-on-vehicle to get here, regardless of what the
@@ -180,6 +310,8 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
     personCount,
     maxRiders: MAX_RIDERS,
     overloaded,
+    plate,
+    plateDiscarded,
     violationReasons,
     confidence: visionResult.confidence ?? 0,
     analysis: overloaded
@@ -189,7 +321,11 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
     debug: {
       ...visionResult.debug,
       yolo: yoloDebug,
-      vision: { ...visionDebug, personCountFromVision: visionResult.personCount ?? null },
+      vision: {
+        ...visionDebug,
+        personCountFromVision: visionResult.personCount ?? null,
+        plateFromVision: visionResult.plate ?? null,
+      },
     },
   };
 }

@@ -69,6 +69,8 @@ function analysisResponse(analysis: ContentAnalysis, extra: Record<string, unkno
     personCount: analysis.personCount,
     maxRiders: analysis.maxRiders,
     overloaded: analysis.overloaded,
+    plate: analysis.plate,
+    plateDiscarded: analysis.plateDiscarded,
     violationReasons: analysis.violationReasons,
     confidence: analysis.confidence,
     analysis: analysis.analysis,

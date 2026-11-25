@@ -20,7 +20,8 @@ export default function HomeScreen() {
         <Text style={styles.title}>Spotted a violation?</Text>
         <Text style={styles.subtitle}>
           Record {MIN_CLIP_MS / 1000}–{MAX_CLIP_MS / 1000} seconds. We pull frames from the clip on
-          your phone and check them for riders without a helmet.
+          your phone and check them for riders without a helmet and for too many people on one
+          two-wheeler, reading the number plate where it is legible.
         </Text>
       </View>
 
@@ -40,7 +41,11 @@ export default function HomeScreen() {
           body={`Stop any time after ${MIN_CLIP_MS / 1000}s; the camera stops itself at ${MAX_CLIP_MS / 1000}s.`}
         />
         <Step index={2} title="Extract" body="Frames are taken from the clip on-device, 3 to 12 depending on length." />
-        <Step index={3} title="Detect" body="Frames are checked for a rider on a vehicle, then for a helmet." />
+        <Step
+          index={3}
+          title="Detect"
+          body="Frames are checked for a rider on a vehicle, then for a helmet, the number of riders, and the plate."
+        />
       </View>
 
       <View style={styles.footer}>

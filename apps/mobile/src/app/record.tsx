@@ -2,11 +2,36 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import { useRouter } from 'expo-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
+import { GestureDetector, usePinchGesture } from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MAX_CLIP_MS, MIN_CLIP_MS } from '../config';
 import { colors, radius, spacing } from '../theme';
 
 const TICK_MS = 100;
+
+/**
+ * How much of the zoom range a full doubling pinch covers.
+ *
+ * CameraView's `zoom` is "a percentage of device's max zoom" — a 0..1 fraction of whatever
+ * that device happens to support, with no API to ask what it is. So there is no real
+ * magnification factor to map a gesture onto, and anything labelled "2x" here would be
+ * invented. 0.5 means spreading two fingers to twice their starting distance moves through
+ * half the range, which leaves fine adjustment possible without a huge hand movement.
+ */
+const PINCH_RANGE_PER_SCALE = 0.5;
+
+/** Step for the +/- buttons: ten taps crosses the whole range. */
+const ZOOM_STEP = 0.1;
+
+/**
+ * Clamp to the 0..1 the camera accepts, rounded to whole percent.
+ *
+ * The rounding is what lets repeated button presses land exactly on 0 and 1 — accumulating
+ * `+= 0.1` in binary floats otherwise drifts and the ends become unreachable.
+ */
+function clampZoom(value: number): number {
+  return Math.min(1, Math.max(0, Math.round(value * 100) / 100));
+}
 
 export default function RecordScreen() {
   const router = useRouter();
@@ -23,6 +48,37 @@ export default function RecordScreen() {
   const [isRecording, setIsRecording] = useState(false);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [error, setError] = useState<string | null>(null);
+
+  const [zoom, setZoom] = useState(0);
+  // Mirrored in a ref because both the pinch callbacks and the buttons need the current
+  // value without being re-created on every zoom change, and a stale closure here would
+  // make each gesture start over from whatever the zoom was when it was last rendered.
+  const zoomRef = useRef(0);
+  const zoomAtPinchStartRef = useRef(0);
+
+  const applyZoom = useCallback((next: number) => {
+    const clamped = clampZoom(next);
+    zoomRef.current = clamped;
+    setZoom(clamped);
+  }, []);
+
+  const pinch = usePinchGesture({
+    // react-native-reanimated is present (expo-router pulls it in), so without this the
+    // callbacks below are compiled as worklets running on the UI thread, where calling a
+    // React setState would crash.
+    runOnJS: true,
+    // Anchor to where the zoom was when the fingers went down, so the gesture is absolute
+    // rather than relative — otherwise each update compounds on the last and the zoom runs
+    // away to an end of the range.
+    onBegin: () => {
+      zoomAtPinchStartRef.current = zoomRef.current;
+    },
+    onUpdate: (event) => {
+      applyZoom(zoomAtPinchStartRef.current + (event.scale - 1) * PINCH_RANGE_PER_SCALE);
+    },
+  });
+
+  const zoomPercent = Math.round(zoom * 100);
 
   const remainingSeconds = Math.max(0, Math.ceil((MAX_CLIP_MS - elapsedMs) / 1000));
   const progress = Math.min(1, elapsedMs / MAX_CLIP_MS);
@@ -55,7 +111,15 @@ export default function RecordScreen() {
       // back button from the report goes home rather than into a dead camera.
       router.replace({
         pathname: '/review',
-        params: { videoUri: result.uri, durationMs: String(durationMs) },
+        // Zoom is read from the ref, not from state: this callback was created when
+        // recording started and its closure still holds whatever the zoom was then.
+        // It travels with the clip because digital zoom crops the frame, which is the
+        // single biggest influence on whether a plate ends up legible.
+        params: {
+          videoUri: result.uri,
+          durationMs: String(durationMs),
+          zoom: String(zoomRef.current),
+        },
       });
     } catch (recordError) {
       setIsRecording(false);
@@ -147,56 +211,124 @@ export default function RecordScreen() {
   }
 
   return (
-    <View style={styles.screen}>
-      <CameraView
-        ref={cameraRef}
-        style={StyleSheet.absoluteFill}
-        facing="back"
-        mode="video"
-        videoQuality="720p"
-        // Audio is never analysed, so recording silently avoids asking for the microphone.
-        mute
-        onCameraReady={() => setIsReady(true)}
-      />
+    // Wraps the whole screen rather than a dedicated hit area: a pinch needs two fingers
+    // and every control here is a one-finger tap, so they cannot be confused for each
+    // other and the Stop button keeps working through the detector.
+    <GestureDetector gesture={pinch}>
+      <View style={styles.screen}>
+        <CameraView
+          ref={cameraRef}
+          style={StyleSheet.absoluteFill}
+          facing="back"
+          mode="video"
+          videoQuality="720p"
+          // 0..1, a fraction of this device's maximum zoom — not a magnification factor.
+          zoom={zoom}
+          // Audio is never analysed, so recording silently avoids asking for the microphone.
+          mute
+          onCameraReady={() => setIsReady(true)}
+        />
 
-      <View style={[styles.topBar, { paddingTop: insets.top + spacing.sm }]}>
-        <View style={styles.recordingPill}>
-          <View style={[styles.recDot, !isRecording && styles.recDotIdle]} />
-          <Text style={styles.recordingText}>
-            {isRecording ? `REC  ${remainingSeconds}s left` : 'Starting camera…'}
+        <View style={[styles.topBar, { paddingTop: insets.top + spacing.sm }]}>
+          <View style={styles.recordingPill}>
+            <View style={[styles.recDot, !isRecording && styles.recDotIdle]} />
+            <Text style={styles.recordingText}>
+              {isRecording ? `REC  ${remainingSeconds}s left` : 'Starting camera…'}
+            </Text>
+          </View>
+        </View>
+
+        {/*
+          Buttons as well as the pinch gesture, for two reasons: a pinch leaves no trace on
+          screen so nothing tells a first-time user it exists, and this clip is being
+          recorded one-handed at the roadside, where a two-finger gesture is awkward.
+        */}
+        <View style={styles.zoomColumn}>
+          <ZoomButton
+            label="+"
+            accessibilityLabel="Zoom in"
+            disabled={zoom >= 1}
+            onPress={() => applyZoom(zoomRef.current + ZOOM_STEP)}
+          />
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Zoom is ${zoomPercent} percent of maximum. Tap to reset.`}
+            disabled={zoom === 0}
+            onPress={() => applyZoom(0)}
+            style={styles.zoomReadout}
+          >
+            <Text style={styles.zoomReadoutLabel}>ZOOM</Text>
+            {/* Percent of the device maximum, because that is the only honest unit the
+                camera gives us — see PINCH_RANGE_PER_SCALE. */}
+            <Text style={styles.zoomReadoutValue}>{zoomPercent}%</Text>
+          </Pressable>
+          <ZoomButton
+            label="−"
+            accessibilityLabel="Zoom out"
+            disabled={zoom <= 0}
+            onPress={() => applyZoom(zoomRef.current - ZOOM_STEP)}
+          />
+        </View>
+
+        <View style={styles.progressTrack}>
+          <View style={[styles.progressFill, { width: `${progress * 100}%` }]} />
+        </View>
+
+        <View style={[styles.bottomBar, { paddingBottom: insets.bottom + spacing.lg }]}>
+          <Text style={styles.hint}>
+            Keep the rider in frame — pinch or use +/− to zoom. Recording stops on its own
+            after {MAX_CLIP_MS / 1000}s.
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            disabled={!canStop}
+            style={({ pressed }) => [
+              styles.stopButton,
+              pressed && styles.stopButtonPressed,
+              !canStop && styles.stopButtonDisabled,
+            ]}
+            onPress={stopEarly}
+          >
+            <View style={styles.stopSquare} />
+          </Pressable>
+          <Text style={styles.hintSmall}>
+            {canStop
+              ? 'Tap to stop'
+              : isRecording
+                ? `Stop available in ${secondsUntilStoppable}s`
+                : `Minimum clip is ${MIN_CLIP_MS / 1000}s`}
           </Text>
         </View>
       </View>
+    </GestureDetector>
+  );
+}
 
-      <View style={styles.progressTrack}>
-        <View style={[styles.progressFill, { width: `${progress * 100}%` }]} />
-      </View>
-
-      <View style={[styles.bottomBar, { paddingBottom: insets.bottom + spacing.lg }]}>
-        <Text style={styles.hint}>
-          Keep the rider in frame. Recording stops on its own after {MAX_CLIP_MS / 1000}s.
-        </Text>
-        <Pressable
-          accessibilityRole="button"
-          disabled={!canStop}
-          style={({ pressed }) => [
-            styles.stopButton,
-            pressed && styles.stopButtonPressed,
-            !canStop && styles.stopButtonDisabled,
-          ]}
-          onPress={stopEarly}
-        >
-          <View style={styles.stopSquare} />
-        </Pressable>
-        <Text style={styles.hintSmall}>
-          {canStop
-            ? 'Tap to stop'
-            : isRecording
-              ? `Stop available in ${secondsUntilStoppable}s`
-              : `Minimum clip is ${MIN_CLIP_MS / 1000}s`}
-        </Text>
-      </View>
-    </View>
+function ZoomButton({
+  label,
+  accessibilityLabel,
+  disabled,
+  onPress,
+}: {
+  label: string;
+  accessibilityLabel: string;
+  disabled: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.zoomButton,
+        pressed && styles.zoomButtonPressed,
+        disabled && styles.zoomButtonDisabled,
+      ]}
+    >
+      <Text style={styles.zoomButtonText}>{label}</Text>
+    </Pressable>
   );
 }
 
@@ -240,6 +372,37 @@ const styles = StyleSheet.create({
   recDot: { width: 10, height: 10, borderRadius: 5, backgroundColor: colors.danger },
   recDotIdle: { backgroundColor: colors.textMuted },
   recordingText: { color: colors.text, fontWeight: '700', fontSize: 13, letterSpacing: 0.5 },
+
+  // Right edge, vertically centred: reachable with a thumb while the phone is held, and
+  // clear of both the REC pill above and the Stop button below.
+  zoomColumn: {
+    position: 'absolute',
+    right: spacing.lg,
+    top: '35%',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  zoomButton: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: 'rgba(11,17,32,0.75)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  zoomButtonPressed: { opacity: 0.6 },
+  zoomButtonDisabled: { opacity: 0.3 },
+  zoomButtonText: { color: colors.text, fontSize: 26, fontWeight: '700', lineHeight: 30 },
+  zoomReadout: {
+    backgroundColor: 'rgba(11,17,32,0.75)',
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+    alignItems: 'center',
+    minWidth: 48,
+  },
+  zoomReadoutLabel: { color: colors.textMuted, fontSize: 9, fontWeight: '700', letterSpacing: 1 },
+  zoomReadoutValue: { color: colors.text, fontSize: 13, fontWeight: '700' },
 
   progressTrack: {
     position: 'absolute',

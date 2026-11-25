@@ -1,11 +1,12 @@
 # Trafik Watcher
 
 Record a short clip of a traffic violation on your phone and have it checked for two
-things: a rider without a helmet, and more than two people on one two-wheeler.
+things: a rider without a helmet, and more than two people on one two-wheeler. The
+vehicle's number plate is read off the same frames where it is legible.
 
 ```
 apps/
-  web-api/   Hono API — YOLOv8n gate, then a vision model for the helmet and rider count
+  web-api/   Hono API — YOLOv8n gate, then a vision model for the helmet, rider count, plate
   mobile/    Expo React Native app — records 5-30s, extracts frames on-device, uploads them
 ```
 
@@ -17,8 +18,9 @@ apps/
 2. `POST /frames` runs the local YOLOv8n model over each frame. If no frame holds both a
    person and a vehicle, the request returns there and the vision model is never called.
 3. The frames YOLO *did* find a rider in are downscaled and up to `VISION_MAX_FRAMES` of
-   them (spread across the clip) go to the vision model in one request, which answers both
-   questions at once: is a helmet being worn, and how many people are on the two-wheeler.
+   them (spread across the clip) go to the vision model in one request, which answers all
+   three questions at once: is a helmet being worn, how many people are on the two-wheeler,
+   and what the plate reads.
 4. A clip is a violation if either rule is broken. `violationReasons` says which — it can
    hold both.
 
@@ -38,6 +40,62 @@ zero would assert an empty bike and could clear an overloaded one. The app rende
 Only `motorcycle` and `bicycle` count for this rule. Three people in a car is not a
 violation, which is why the overloading check uses a narrower class list
 (`TWO_WHEELER_CLASSES`) than the rider gate (`VEHICLE_CLASSES`).
+
+### Reading the number plate
+
+The same vision-model call transcribes the plate — there is no separate OCR stage and no
+plate detector. YOLO cannot help: COCO's 80 classes contain no licence plate, so it has no
+way to even locate one.
+
+The plate is the only field in the report that names a specific person's vehicle, so it is
+held to a stricter rule than the rest: **a partial read is reported as no read.** The prompt
+tells the model to answer `null` rather than guess at characters it cannot resolve, and
+`parsePlate` in `visionService.ts` then throws away anything that is not plainly a plate —
+prose, `"N/A"`, `"not visible"`, fragments under three characters, and any string carrying
+punctuation. Accepted plates are uppercased with whitespace collapsed, so `MH 12 AB 1234`
+and `MH12AB1234` cannot read as two different vehicles.
+
+A rejected guess is not silently discarded: `debug.plateRejected` holds what the model
+offered, and the response carries `plateDiscarded: true` so the app can say "a reading was
+discarded" instead of "no plate was visible". Only the flag is sent, never the text —
+putting the refused string in the response would land it on screen, which is the whole
+thing refusing it was meant to prevent.
+
+The prompt also requires `plate` and `analysis` to agree. Without that they can disagree in
+the worst direction: the model names the plate in prose at high confidence while leaving the
+field null, so the server has a plate it will not use and the user is told it was
+unreadable. Five clauses pushing toward `null` plus a separate instruction to describe the
+plate made that outcome likely, and a model can satisfy both at once by hedging the field.
+
+Expect this to come back `null` often. A plate is a small, high-frequency detail on a moving
+vehicle, and three things in the pipeline work against it:
+
+- `VISION_FRAME_MAX_PX` downscales each frame before it is sent. At the local default of
+  `640` a plate is usually a handful of pixels tall and genuinely unreadable; `1024` (the
+  deployed setting) is the practical floor, and raising it further costs prefill tokens
+  quadratically.
+- Phone video is 720p, and motion blur lands hardest on exactly the high-contrast fine
+  detail a plate consists of.
+- A plate is only legible from behind or in front. A clip shot from the side has none.
+
+To counter that, frames are **cropped to the vehicle before being sent**. YOLO already
+produces boxes in the original frame's coordinates, so `inspectFrame` returns a
+`subjectBox` — the chosen vehicle unioned with whoever is riding it, padded by 20% — and
+`prepareForVision` crops to it before the downscale.
+
+This is close to free. The frame is capped at `VISION_FRAME_MAX_PX` either way, so the
+token cost is unchanged; what changes is what those pixels are of. On a test frame a
+subject occupying 4% of the image became 51% of what the model sees, which is about 3.5x
+the linear resolution on the plate. A small crop is deliberately *enlarged* to the cap,
+because the glyphs have to span enough patches for the model to read them at all.
+
+Set `VISION_CROP_TO_SUBJECT=0` to go back to whole frames. `debug.vision.croppedToSubject`
+reports how many frames were actually cropped — fewer than `framesSentToVision` means YOLO
+found a rider but no vehicle box, or the subject already filled the frame.
+
+The remaining lever is the model. A 4-bit 7B running locally is the weakest OCR of the
+options here; the hosted 235B reads plates markedly better and is fast enough to afford
+`VISION_FRAME_MAX_PX=1024` or more. If plates matter, that is the switch to make.
 
 Known limitation: YOLOv8n letterboxes every frame into 640x640, so a very tall image loses
 a lot of detail — a 960x2133 test photo was detected as `person` but its motorcycle was
@@ -61,6 +119,39 @@ pnpm mobile:install
 cd apps/mobile && cp .env.example .env   # point EXPO_PUBLIC_API_URL at your LAN IP
 pnpm mobile                              # then open in Expo Go on a real phone
 ```
+
+## Camera zoom
+
+The record screen zooms by pinch, or by the +/− buttons on the right edge. Both drive
+`CameraView`'s `zoom` prop, and the chosen level travels with the clip into
+`debug.clientMeta.zoom`.
+
+Zoom is worth having here for a specific reason: YOLO letterboxes every frame to 640x640 and
+the vision model gets frames capped at `VISION_FRAME_MAX_PX`, so a vehicle that fills more
+of the original frame keeps more real pixels through both downscales. Framing tightly at
+capture time is the cheapest version of the crop-and-zoom idea above — which is also why the
+zoom level is the first thing to check when a plate came back unreadable.
+
+Two things about the units, because they are easy to get wrong:
+
+- **`zoom` is `0`–`1`, a fraction of whatever this device's maximum is** — not a
+  magnification factor. `0.5` is not "2x"; on one phone it may be 3x and on another 50x.
+- **There is no API to ask what the maximum is.** expo-camera exposes no max-zoom query
+  (`getAvailableLensesAsync` is iOS-only and returns lens identifiers, not factors). That is
+  why the UI reads "40%" rather than a magnification — a factor label would be fabricated.
+
+Past the device's optical range the zoom is digital, which crops and upscales rather than
+resolving more detail. It still helps by filling the frame, but it is not free.
+
+Pinch needs `react-native-gesture-handler` (in Expo Go, so no development build) and the
+`GestureHandlerRootView` wrapper in `src/app/_layout.tsx`. Without that wrapper the gesture
+silently never fires on Android.
+
+Unverified: this screen starts recording as soon as the preview is ready, so zoom is only
+ever changed *during* a recording, and the expo-camera docs say nothing about whether that
+is supported on both platforms. If zoom turns out not to take effect mid-recording, the fix
+is a short pre-roll — hold the preview with a "Start" tap so framing happens before
+`recordAsync` is called.
 
 ## Deploying the API (Google Cloud Run)
 
@@ -157,22 +248,23 @@ same analysis shape:
 {
   "human": true, "ridingVehicle": true, "helmet": false, "helmetChecked": true,
   "personCount": 3, "maxRiders": 2, "overloaded": true,
+  "plate": "MH 12 AB 1234", "plateDiscarded": false,
   "violation": true, "violationReasons": ["no-helmet", "overloaded"],
   "confidence": 0.82, "analysis": "…", "debug": { }
 }
 ```
 
-`violation` is the OR of the rules; `violationReasons` is why. `personCount` is `null` and
-`helmetChecked` is `false` when the vision model did not answer — in that case `violation:
-false` means "not checked", not "clean".
+`violation` is the OR of the rules; `violationReasons` is why. `personCount`, `plate` and
+`helmetChecked` are `null`/`false` when the vision model did not answer — in that case
+`violation: false` means "not checked", not "clean".
 
 ## Vision model
 
 `VISION_API_URL` expects an OpenAI-compatible `/chat/completions` endpoint that accepts
 image parts as base64 data URLs.
 
-If it is unset, the API still answers, but `helmetChecked` comes back `false` and
-`personCount` `null`, with the reason in `analysis`. The app shows that as "Not checked"
+If it is unset, the API still answers, but `helmetChecked` comes back `false` with
+`personCount` and `plate` both `null`, and the reason in `analysis`. The app shows that as "Not checked"
 rather than "No violation" — an unconfigured server must not look like a clean road.
 
 ### Hosted model (what the deployed API uses)
@@ -220,6 +312,7 @@ equally well if you can download it: point `VISION_API_URL` at
 | `VISION_MAX_FRAMES` | `4` | How many rider frames reach the vision model. |
 | `VISION_FRAME_MAX_PX` | `640` | Long-edge cap applied before sending. |
 | `VISION_TIMEOUT_MS` | `180000` | Abort the vision call after this long. |
+| `VISION_CROP_TO_SUBJECT` | `1` | Crop frames to the vehicle and riders. `0` sends whole frames. |
 | `MAX_RIDERS` | `2` | People allowed on one two-wheeler. Above this is a violation. |
 
 The vision defaults are sized for the local 7B model, where prefill over image patches is

@@ -44,7 +44,8 @@ export const TWO_WHEELER_CLASSES = new Set(['motorcycle', 'bicycle']);
  */
 const RIDER_OVERLAP_THRESHOLD = 0.15;
 
-type Box = [number, number, number, number];
+/** `[x1, y1, x2, y2]` in the original image's pixel coordinates. */
+export type Box = [number, number, number, number];
 
 export type FrameInspection = {
   /** Distinct class labels present in the frame. */
@@ -58,6 +59,14 @@ export type FrameInspection = {
    * overloaded bike, and summing them would report it as one.
    */
   peopleOnTwoWheeler: number;
+  /**
+   * The vehicle and its riders as one box, or null when no vehicle was found.
+   *
+   * This is what makes a crop possible: it marks the only part of the frame the vision
+   * model has any reason to look at. Everything outside it is road, sky and bystanders,
+   * which cost the same per pixel as the plate does.
+   */
+  subjectBox: Box | null;
 };
 
 type Detection = {
@@ -100,7 +109,71 @@ export class YoloService {
       peopleOnTwoWheeler = Math.max(peopleOnTwoWheeler, riders);
     }
 
-    return { labels, riderFound, peopleOnTwoWheeler };
+    const vehicles = detections.filter((detection) => VEHICLE_CLASSES.has(detection.className));
+
+    return {
+      labels,
+      riderFound,
+      peopleOnTwoWheeler,
+      subjectBox: this.pickSubjectBox(vehicles, people),
+    };
+  }
+
+  /**
+   * The one vehicle worth cropping to, expanded to include whoever is riding it.
+   *
+   * Frames can hold several vehicles, and a crop can only be about one. Preference order is
+   * two-wheeler first (that is what both rules are about), then the one carrying the most
+   * riders, then the largest — largest last because the nearest vehicle is often a passing
+   * car that has nothing to do with the clip.
+   *
+   * Riders are unioned in because a crop to the machine alone would cut off the very thing
+   * the helmet question is about.
+   */
+  private pickSubjectBox(vehicles: Detection[], people: Detection[]): Box | null {
+    let best: { box: Box; riders: number; twoWheeler: boolean; area: number } | null = null;
+
+    for (const vehicle of vehicles) {
+      const riders = people.filter(
+        (person) => this.overlapFraction(person.box, vehicle.box) >= RIDER_OVERLAP_THRESHOLD,
+      );
+
+      let box = vehicle.box;
+      for (const rider of riders) {
+        box = this.unionBox(box, rider.box);
+      }
+
+      const candidate = {
+        box,
+        riders: riders.length,
+        twoWheeler: TWO_WHEELER_CLASSES.has(vehicle.className),
+        area: this.boxArea(vehicle.box),
+      };
+
+      if (
+        !best
+        || (candidate.twoWheeler !== best.twoWheeler ? candidate.twoWheeler
+          : candidate.riders !== best.riders ? candidate.riders > best.riders
+            : candidate.area > best.area)
+      ) {
+        best = candidate;
+      }
+    }
+
+    return best?.box ?? null;
+  }
+
+  private unionBox(a: Box, b: Box): Box {
+    return [
+      Math.min(a[0], b[0]),
+      Math.min(a[1], b[1]),
+      Math.max(a[2], b[2]),
+      Math.max(a[3], b[3]),
+    ];
+  }
+
+  private boxArea(box: Box): number {
+    return Math.max(0, box[2] - box[0]) * Math.max(0, box[3] - box[1]);
   }
 
   async detectFrame(imageBuffer: Buffer): Promise<Detection[]> {

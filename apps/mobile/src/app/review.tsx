@@ -1,6 +1,15 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Image, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import {
+  ActivityIndicator,
+  Image,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { submitFrames, type ViolationReport } from '../api/client';
 import { FRAME_QUALITY, MAX_CLIP_MS, frameCountForDuration } from '../config';
@@ -16,10 +25,17 @@ type Phase =
 export default function ReviewScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const params = useLocalSearchParams<{ videoUri?: string; durationMs?: string }>();
+  const params = useLocalSearchParams<{
+    videoUri?: string;
+    durationMs?: string;
+    zoom?: string;
+  }>();
 
   const videoUri = params.videoUri ?? '';
   const durationMs = Number(params.durationMs) || MAX_CLIP_MS;
+  // Router params are always strings, and `|| 0` would also swallow a genuine 0 — which is
+  // the common case, so it has to survive as 0 rather than become NaN.
+  const zoom = Number.isFinite(Number(params.zoom)) ? Number(params.zoom) : 0;
   const frameCount = frameCountForDuration(durationMs);
 
   const [phase, setPhase] = useState<Phase>({ kind: 'extracting', done: 0, total: frameCount });
@@ -53,6 +69,7 @@ export default function ReviewScreen() {
         capturedAt: new Date().toISOString(),
         durationMs,
         frameTimesMs: extracted.map((frame) => frame.timeMs),
+        zoom,
       });
 
       setPhase({ kind: 'done', report });
@@ -62,7 +79,7 @@ export default function ReviewScreen() {
         message: error instanceof Error ? error.message : 'Something went wrong.',
       });
     }
-  }, [videoUri, durationMs, frameCount]);
+  }, [videoUri, durationMs, frameCount, zoom]);
 
   useEffect(() => {
     if (hasRunRef.current) return;
@@ -243,10 +260,53 @@ function Verdict({ report }: { report: ViolationReport }) {
         />
       </View>
 
+      <Plate report={report} />
+
       <View style={styles.card}>
         <Text style={styles.sectionLabel}>MODEL NOTES</Text>
         <Text style={styles.cardBody}>{report.analysis}</Text>
       </View>
+    </View>
+  );
+}
+
+/**
+ * The vehicle's plate, or a reason there isn't one.
+ *
+ * Its own card rather than a fifth stat tile: a plate is the only field here that names a
+ * specific vehicle, so it has to be readable character by character — hence monospace, wide
+ * letter spacing, and no truncation. The "not readable" case names which step fell short,
+ * because "no plate" from an unreachable model and "no plate" from a blurred frame call for
+ * completely different fixes.
+ */
+function Plate({ report }: { report: ViolationReport }) {
+  if (report.plate) {
+    return (
+      <View style={styles.card}>
+        <Text style={styles.sectionLabel}>NUMBER PLATE</Text>
+        <Text style={styles.plateValue} selectable>
+          {report.plate}
+        </Text>
+        <Text style={styles.plateCaveat}>
+          Read from the clip by the vision model. Check it against the footage before relying on it.
+        </Text>
+      </View>
+    );
+  }
+
+  return (
+    <View style={styles.card}>
+      <Text style={styles.sectionLabel}>NUMBER PLATE</Text>
+      <Text style={styles.plateMissing}>Not readable</Text>
+      <Text style={styles.cardBody}>
+        {!report.helmetChecked
+          ? 'The vision model was not reached, so the plate was never checked.'
+          : report.plateDiscarded
+            ? 'A reading was offered but did not look like a whole plate, so it was discarded '
+              + 'rather than shown. Showing a half-read plate would name the wrong vehicle.'
+            : 'No plate was legible in these frames — too small, blurred, angled away or out of '
+              + 'shot. A partly readable plate is reported as none rather than guessed at.'}
+      </Text>
     </View>
   );
 }
@@ -297,6 +357,18 @@ const styles = StyleSheet.create({
   },
   factLabel: { color: colors.textMuted, fontSize: 11, fontWeight: '700', letterSpacing: 1 },
   factValue: { color: colors.text, fontSize: 17, fontWeight: '700' },
+
+  plateValue: {
+    color: colors.text,
+    fontSize: 26,
+    fontWeight: '700',
+    letterSpacing: 3,
+    // Monospace so 0/O and 1/I/l can be told apart, which is the whole point of showing a
+    // plate. Android has no "Courier", so the family has to be picked per platform.
+    fontFamily: Platform.select({ ios: 'Courier', android: 'monospace', default: 'monospace' }),
+  },
+  plateCaveat: { color: colors.textMuted, fontSize: 12, lineHeight: 18 },
+  plateMissing: { color: colors.warning, fontSize: 17, fontWeight: '700' },
 
   framesBlock: { gap: spacing.sm },
   filmstrip: { gap: spacing.sm, paddingRight: spacing.lg },
