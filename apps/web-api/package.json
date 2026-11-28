@@ -8,6 +8,7 @@
     "scripts": {
         "start": "tsx src/index.ts",
         "db:migrate": "tsx src/db/migrate.ts",
+        "db:verify": "tsx src/db/live.verify.mts",
         "test": "pnpm test:db && pnpm test:dashboard",
         "test:db": "tsx src/db/violationsRepository.test.mts && tsx src/db/schema.test.mts",
         "test:dashboard": "tsx src/serveDashboard.test.mts"

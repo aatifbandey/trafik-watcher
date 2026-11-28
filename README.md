@@ -404,9 +404,18 @@ vision-model time, so a dropped row is logged while the response still goes out.
 # once, and after any change to apps/web-api/src/db/schema.sql
 pnpm --filter web-api db:migrate
 
-# no database needed; checks ids, validation, summaries, and the SQL under pg-mem
-pnpm --filter web-api test:db
+# no database needed: ids, input validation, summaries, TLS handling, the SQL under
+# pg-mem, and the dashboard's static route
+pnpm --filter web-api test
+
+# against the real DATABASE_URL: the things pg-mem cannot execute — the regex CHECK, the
+# aggregate FILTER, RLS state, and the catalog's own view of types and nullability.
+# Writes one row and deletes it.
+pnpm --filter web-api db:verify
 ```
+
+`db:verify` is the one to run after any schema change, and against a new database before
+trusting it. Verified on PostgreSQL 18.7 (Neon): 44 checks.
 
 **Where to host it.** Any Postgres works — only `DATABASE_URL` changes. The connection
 string contains a password, so on Cloud Run it belongs in Secret Manager alongside
@@ -434,7 +443,7 @@ direct one because it is a single long transaction doing DDL, which is what an u
 session is for.
 
 Telling them apart: on **Neon** the pooled hostname contains `-pooler`, and the direct
-string is the identical string with those eight characters deleted. On **Supabase** the
+string is the identical string with `-pooler` deleted from it. On **Supabase** the
 pooled string is the *Transaction pooler* on port `6543`, and the direct is port `5432`.
 
 Put both in `.env` and the right one gets used automatically — `db:migrate` reads

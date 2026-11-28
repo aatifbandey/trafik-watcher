@@ -1,3 +1,11 @@
 node_modules
 .pnpm-store
-.env
+
+# Every .env variant, not just the bare name.
+#
+# A plain `.env` line misses .env.local, .env.production, .env.bak and anything else
+# alongside it — all of which hold the same credentials and none of which git would have
+# refused. The allow-list below is what keeps the documented template tracked.
+.env*
+!.env.example
+!apps/mobile/.env.example
