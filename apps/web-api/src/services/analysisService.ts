@@ -1,4 +1,5 @@
 import sharp from 'sharp';
+import { readPlateFromFrames } from './plateReaderService.js';
 import { VisionService } from './visionService.js';
 import { PERSON_CLASS, yoloService, type Box } from './yoloService.js';
 
@@ -40,6 +41,8 @@ export type ContentAnalysis = {
    * reading was discarded" can be told apart — different problems with different fixes.
    */
   plateDiscarded: boolean;
+  /** Which stage produced `plate`: the dedicated reader, the combined call, or neither. */
+  plateSource: 'plate-stage' | 'combined-call' | 'none';
   /**
    * Which rules were broken, as short machine-readable tags ('no-helmet', 'overloaded').
    * Empty when `violation` is false. Two rules can fire on one clip, so a single boolean
@@ -48,6 +51,24 @@ export type ContentAnalysis = {
   violationReasons: string[];
   confidence: number;
   analysis: string;
+  /** Zero-based indexes of the uploaded frames YOLO found a rider on a vehicle in. */
+  riderFrameIndexes: number[];
+  /**
+   * The frames the verdict was actually based on — those sent to the vision model.
+   *
+   * The evidence set, not "the frame where the violation happened". The vision model is
+   * given a batch and returns one answer for the batch, so which individual frame shows a
+   * bare head is not something this pipeline knows. Reporting one would be inventing it;
+   * pinning it down would cost one call per frame instead of one per clip.
+   */
+  visionFrameIndexes: number[];
+  /**
+   * The frame the reported plate was read from, or null.
+   *
+   * Exact, unlike the above: plate crops are read one call each, so the winning read has a
+   * single known source.
+   */
+  plateFrameIndex: number | null;
   debug: Record<string, unknown>;
 };
 
@@ -206,25 +227,60 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
   const detectedLabels = new Set<string>();
   // The subject box travels with its own frame: boxes are in that frame's pixel
   // coordinates, so pairing one with a different frame would crop the wrong region.
-  const riderFrames: Array<{ frame: Buffer; subjectBox: Box | null }> = [];
+  //
+  // `frameIndex` is the frame's position in what the client uploaded, carried alongside
+  // because this array holds only the rider frames. Renumbering them 0..n downstream would
+  // produce indexes that point at nothing a human could go and look at.
+  const riderFrames: Array<{
+    frame: Buffer;
+    subjectBox: Box | null;
+    vehicleBox: Box | null;
+    frameIndex: number;
+  }> = [];
   let yoloPeopleOnTwoWheeler = 0;
 
   // Every frame is scored, rather than stopping at the first hit, because the frames a
   // rider appears in are exactly the ones worth showing the vision model.
-  for (const frame of frames) {
-    const { riderFound, labels, peopleOnTwoWheeler, subjectBox } =
+  for (const [frameIndex, frame] of frames.entries()) {
+    const { riderFound, labels, peopleOnTwoWheeler, subjectBox, vehicleBox } =
       await yoloService.inspectFrame(frame);
     labels.forEach((label) => detectedLabels.add(label));
-    if (riderFound) riderFrames.push({ frame, subjectBox });
+    if (riderFound) riderFrames.push({ frame, subjectBox, vehicleBox, frameIndex });
     // Max rather than sum: the same riders reappear in consecutive frames of one clip.
     yoloPeopleOnTwoWheeler = Math.max(yoloPeopleOnTwoWheeler, peopleOnTwoWheeler);
   }
 
+  const riderFrameIndexes = riderFrames.map((entry) => entry.frameIndex);
+
+  // What the phone actually uploaded, as decoded here.
+  //
+  // Worth reporting because it is the ceiling on everything downstream and it cannot be
+  // inferred from the client code: expo-camera documents its `videoQuality` resolution
+  // tiers as Android-only, so what an iPhone really records is a question only the pixels
+  // can answer. If a plate is unreadable and this says 1280x720, no amount of prompt or
+  // crop work will fix it — the detail was never captured.
+  const frameSizes = Array.from(
+    new Set(
+      await Promise.all(
+        frames.map(async (frame) => {
+          try {
+            const { width, height } = await sharp(frame).rotate().metadata();
+            return `${width ?? '?'}x${height ?? '?'}`;
+          } catch {
+            return 'unreadable';
+          }
+        }),
+      ),
+    ),
+  );
+
   const yoloDebug = {
     framesSampled: frames.length,
+    frameSizes,
     detectedLabels: Array.from(detectedLabels),
     riderVehicleDetected: riderFrames.length > 0,
     riderFrameCount: riderFrames.length,
+    riderFrameIndexes,
     // Reported for comparison only, never used to decide the verdict. Box overlap cannot
     // tell a third rider from someone standing behind the bike, and occlusion makes it
     // undercount, so a disagreement with the vision model's count is informative rather
@@ -244,14 +300,19 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
       overloaded: false,
       plate: null,
       plateDiscarded: false,
+      plateSource: 'none',
       violationReasons: [],
       confidence: 0,
       analysis: 'Local YOLO detection found no rider-on-vehicle in the sampled frames; vision model was not called.',
+      riderFrameIndexes,
+      visionFrameIndexes: [],
+      plateFrameIndex: null,
       debug: { yolo: yoloDebug },
     };
   }
 
   const selected = pickSpread(riderFrames, MAX_VISION_FRAMES);
+  const visionFrameIndexes = selected.map((entry) => entry.frameIndex);
   const prepared = await Promise.all(
     selected.map((entry) => prepareForVision(entry.frame, entry.subjectBox)),
   );
@@ -260,6 +321,7 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
 
   const visionDebug = {
     framesSentToVision: visionFrames.length,
+    visionFrameIndexes,
     frameMaxPx: VISION_FRAME_MAX_PX,
     bytesSentToVision: visionFrames.reduce((sum, frame) => sum + frame.length, 0),
     // How many were actually cropped to the vehicle. Below framesSentToVision means YOLO
@@ -268,7 +330,13 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
     cropEnabled: CROP_TO_SUBJECT,
   };
 
-  const visionResult = await visionService.inspectFrames(visionFrames);
+  // Stages 2 and 3 are independent questions about differently prepared images, so they run
+  // together rather than one after the other. Keeping them sequential would add the plate
+  // stage's latency to every report for no benefit.
+  const [visionResult, plateStage] = await Promise.all([
+    visionService.inspectFrames(visionFrames),
+    readPlateFromFrames(riderFrames),
+  ]);
 
   // Only trust a count that came back from a model that actually answered. Everything else
   // stays null, which the client renders as "not checked" rather than as a cleared clip.
@@ -277,8 +345,31 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
 
   // Same rule as the count: a plate is only worth reporting if a model that answered gave
   // it. Anything else is null, which the client shows as "not readable".
-  const plate = visionResult.ok ? visionResult.plate ?? null : null;
-  const plateDiscarded = plate === null && Boolean(visionResult.debug?.plateRejected);
+  const combinedCallPlate = visionResult.ok ? visionResult.plate ?? null : null;
+
+  // The dedicated stage wins when it produced a plate, because its reading came off a crop
+  // of the plate itself, corroborated across frames. The combined call stays as a fallback
+  // rather than being removed: it costs nothing extra (it is the same request that answers
+  // the helmet question) and it still covers the cases the detector misses — an angled or
+  // partly occluded plate a human eye picks out of the wider shot.
+  const plate = plateStage.plate ?? combinedCallPlate;
+  const plateSource: ContentAnalysis['plateSource'] = plateStage.plate
+    ? 'plate-stage'
+    : combinedCallPlate
+      ? 'combined-call'
+      : 'none';
+
+  // Only the dedicated stage knows which frame its reading came from. The combined call is
+  // handed a batch of frames and returns one answer, so a plate from that route has no
+  // single source frame — null rather than a guess at the most likely one.
+  const plateFrameIndex = plateSource === 'plate-stage' ? plateStage.plateFrameIndex : null;
+
+  // A reading was offered and refused somewhere, and nothing survived to show. True if
+  // either stage threw one away, since both apply the same parsePlate guard.
+  const plateStageRejected = Array.isArray(plateStage.debug?.reads)
+    && (plateStage.debug.reads as Array<{ rejected?: string }>).some((read) => read.rejected);
+  const plateDiscarded =
+    plate === null && (Boolean(visionResult.debug?.plateRejected) || plateStageRejected);
 
   const noHelmet = visionResult.ok && (visionResult.violation ?? false);
 
@@ -291,6 +382,9 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
   // or frames that were never cropped. Only the server can tell them apart.
   console.log(
     `vision: plate=${plate ?? 'none'}`
+      + ` via=${plateSource}`
+      + ` agreement=${plateStage.agreement}/${plateStage.debug?.readsAttempted ?? 0}`
+      + (plateStage.skippedReason ? ` plateStageSkipped="${plateStage.skippedReason}"` : '')
       + (visionResult.debug?.plateRejected ? ` rejected="${visionResult.debug.plateRejected}"` : '')
       + ` riders=${personCount ?? 'unknown'}`
       + ` helmet=${visionResult.ok ? String(visionResult.helmet) : 'unchecked'}`
@@ -312,8 +406,12 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
     overloaded,
     plate,
     plateDiscarded,
+    plateSource,
     violationReasons,
     confidence: visionResult.confidence ?? 0,
+    riderFrameIndexes,
+    visionFrameIndexes,
+    plateFrameIndex,
     analysis: overloaded
       ? `${personCount} people on one two-wheeler, over the limit of ${MAX_RIDERS}. `
         + `${visionResult.analysis ?? ''}`.trim()
@@ -325,6 +423,17 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
         ...visionDebug,
         personCountFromVision: visionResult.personCount ?? null,
         plateFromVision: visionResult.plate ?? null,
+      },
+      // The plate stage's own diagnostics. `plateWidthPx` on each candidate is the first
+      // thing to read when a plate comes back null: it separates "the capture never had
+      // the detail" from "the detail was there and the read failed".
+      plateStage: {
+        ran: plateStage.ran,
+        skippedReason: plateStage.skippedReason,
+        plate: plateStage.plate,
+        agreement: plateStage.agreement,
+        source: plateSource,
+        ...plateStage.debug,
       },
     },
   };

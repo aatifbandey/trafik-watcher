@@ -8,6 +8,35 @@ export const MAX_CLIP_MS = 30_000;
  */
 export const MIN_CLIP_MS = 5_000;
 
+/**
+ * Digital zoom applied automatically when recording starts, on a device with no telephoto
+ * lens to switch to.
+ *
+ * The unit is the awkward part: `zoom` is a fraction of *this device's* maximum, and
+ * expo-camera exposes no way to ask what that maximum is. So this number means different
+ * magnifications on different phones — on a 5x device it is modest, on a 50x superzoom it
+ * is a lot. That unknowability is the reason to keep it low rather than high.
+ *
+ * It is a real trade, not a free win. Digital zoom crops the sensor rather than resolving
+ * more detail, so it helps only because the recording is then spending its fixed output
+ * resolution on the vehicle instead of on sky and tarmac. Against that, a tighter frame
+ * makes it easier to lose a moving rider out of shot entirely — and a clip with no rider
+ * in it is gated out by YOLO and produces no report at all, which is worse than a report
+ * with an unreadable plate.
+ */
+export const AUTO_ZOOM_DIGITAL = 0.3;
+
+/**
+ * Digital zoom applied when a telephoto lens *was* found and selected.
+ *
+ * Zero on purpose. The telephoto lens is true optical magnification — it resolves detail
+ * that digital zoom can only upscale — so the goal has already been met by better means,
+ * and stacking a crop on top of it would compound the field-of-view risk above for no
+ * extra real resolution. Raise it only if real footage shows the telephoto framing is
+ * still too wide.
+ */
+export const AUTO_ZOOM_WITH_TELEPHOTO = 0;
+
 /** The API rejects a request carrying more than this many frames. */
 export const MAX_FRAMES = 12;
 
@@ -17,8 +46,22 @@ export const MIN_FRAMES = 3;
 /** Roughly one frame every few seconds, which is what the 30s/8-frame default works out to. */
 const TARGET_FRAME_INTERVAL_MS = 3_750;
 
-/** JPEG quality for extracted frames. 0.6 keeps each frame well under 200 KB. */
-export const FRAME_QUALITY = 0.6;
+/**
+ * JPEG quality for extracted frames.
+ *
+ * Raised from 0.6, which was chosen when upload size was the only concern. It is the wrong
+ * trade for a licence plate: JPEG discards high-frequency detail first, and a plate is
+ * nothing but high-frequency detail — a few small glyphs whose edges are exactly what the
+ * compressor throws away. A helmet survives 0.6 because it is a large, low-frequency blob;
+ * the plate characters do not, and they are destroyed on the phone, before the server has
+ * any chance to crop or enlarge them.
+ *
+ * The headroom is there: the API caps a frame at 2 MB and a request at 12 MB, a 30s clip
+ * samples 8 frames, and a 1080p frame at this quality lands a few hundred kilobytes. If
+ * `frameSizes` in the server's debug ever reports 4K frames, revisit this — at that size
+ * the per-frame cap is the binding constraint.
+ */
+export const FRAME_QUALITY = 0.85;
 
 /**
  * How many frames to pull from a clip of the given length.

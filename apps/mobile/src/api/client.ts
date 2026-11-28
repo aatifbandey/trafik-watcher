@@ -55,6 +55,15 @@ export type ReportMeta = {
    * first thing to check when a plate came back unreadable.
    */
   zoom: number;
+  /**
+   * The lens the clip was shot on, when auto-zoom was able to choose one (iOS only).
+   *
+   * Distinct from `zoom` because the two are not interchangeable: a telephoto lens
+   * resolves detail that digital zoom can only enlarge. Without this, a report shot at
+   * `zoom: 0` on the telephoto is indistinguishable from one shot wide with no zoom at
+   * all, which is the difference between a readable plate and an unreadable one.
+   */
+  lens?: string;
 };
 
 // EXPO_PUBLIC_* values are inlined into the JS bundle at build time, which means anything

@@ -67,6 +67,17 @@ export type FrameInspection = {
    * which cost the same per pixel as the plate does.
    */
   subjectBox: Box | null;
+  /**
+   * The same chosen vehicle *without* its riders unioned in, or null when no vehicle was
+   * found.
+   *
+   * Kept separately because the two boxes answer different questions. `subjectBox` has to
+   * include the rider — that is what the helmet call is about. A plate is bolted to the
+   * machine, and a rider is roughly twice the height of the bike, so unioning them doubles
+   * the crop height and halves the resolution the plate gets for nothing. The plate stage
+   * localises inside this tighter box instead.
+   */
+  vehicleBox: Box | null;
 };
 
 type Detection = {
@@ -110,12 +121,14 @@ export class YoloService {
     }
 
     const vehicles = detections.filter((detection) => VEHICLE_CLASSES.has(detection.className));
+    const subject = this.pickSubject(vehicles, people);
 
     return {
       labels,
       riderFound,
       peopleOnTwoWheeler,
-      subjectBox: this.pickSubjectBox(vehicles, people),
+      subjectBox: subject?.box ?? null,
+      vehicleBox: subject?.vehicleBox ?? null,
     };
   }
 
@@ -127,11 +140,21 @@ export class YoloService {
    * riders, then the largest — largest last because the nearest vehicle is often a passing
    * car that has nothing to do with the clip.
    *
-   * Riders are unioned in because a crop to the machine alone would cut off the very thing
-   * the helmet question is about.
+   * Riders are unioned into `box` because a crop to the machine alone would cut off the very
+   * thing the helmet question is about. `vehicleBox` keeps the un-unioned box for the plate
+   * stage, which wants the opposite trade-off.
    */
-  private pickSubjectBox(vehicles: Detection[], people: Detection[]): Box | null {
-    let best: { box: Box; riders: number; twoWheeler: boolean; area: number } | null = null;
+  private pickSubject(
+    vehicles: Detection[],
+    people: Detection[],
+  ): { box: Box; vehicleBox: Box } | null {
+    let best: {
+      box: Box;
+      vehicleBox: Box;
+      riders: number;
+      twoWheeler: boolean;
+      area: number;
+    } | null = null;
 
     for (const vehicle of vehicles) {
       const riders = people.filter(
@@ -145,6 +168,7 @@ export class YoloService {
 
       const candidate = {
         box,
+        vehicleBox: vehicle.box,
         riders: riders.length,
         twoWheeler: TWO_WHEELER_CLASSES.has(vehicle.className),
         area: this.boxArea(vehicle.box),
@@ -160,7 +184,7 @@ export class YoloService {
       }
     }
 
-    return best?.box ?? null;
+    return best ? { box: best.box, vehicleBox: best.vehicleBox } : null;
   }
 
   private unionBox(a: Box, b: Box): Box {

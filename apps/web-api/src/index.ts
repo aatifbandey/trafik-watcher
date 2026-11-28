@@ -9,6 +9,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { Hono, type Context } from 'hono';
 import { serve } from '@hono/node-server';
+import { databaseConfigured } from './db/pool.js';
+import {
+  clampLimit,
+  getViolationCounts,
+  getViolationDebug,
+  listViolations,
+  recordViolation,
+} from './db/violationsRepository.js';
 import { analyzeFrames, type ContentAnalysis } from './services/analysisService.js';
 import { FrameExtractorService } from './services/frameExtractorService.js';
 
@@ -58,6 +66,38 @@ function rejectRequest(ctx: Context) {
   return null;
 }
 
+/**
+ * Store the analysis, and never let storing it break the response.
+ *
+ * The try/catch is belt-and-braces over `tryQuery`, which already swallows its own
+ * failures: by the time this runs, the request has spent real money and up to ninety
+ * seconds of vision-model time, and the client is holding a result it cannot get back. A
+ * dropped row is recoverable from the logs; a 500 here throws the work away.
+ *
+ * Awaited rather than fired and forgotten, because on Cloud Run the CPU is throttled the
+ * moment a response is returned — a pending insert would simply stop mid-flight.
+ */
+async function persistAnalysis(
+  analysis: ContentAnalysis,
+  clientMeta: unknown,
+  frameCount: number,
+): Promise<string | null> {
+  if (!databaseConfigured()) return null;
+
+  try {
+    const id = await recordViolation({ analysis, clientMeta, frameCount });
+    if (id) {
+      console.log(`db: stored ${id} violation=${analysis.violation} plate=${analysis.plate ?? 'none'}`);
+    }
+    return id;
+  } catch (error) {
+    console.error(
+      `db: failed to store report: ${error instanceof Error ? error.message : 'unknown error'}`,
+    );
+    return null;
+  }
+}
+
 function analysisResponse(analysis: ContentAnalysis, extra: Record<string, unknown>) {
   return {
     message: 'Video processing complete',
@@ -71,6 +111,8 @@ function analysisResponse(analysis: ContentAnalysis, extra: Record<string, unkno
     overloaded: analysis.overloaded,
     plate: analysis.plate,
     plateDiscarded: analysis.plateDiscarded,
+    plateSource: analysis.plateSource,
+    plateFrameIndex: analysis.plateFrameIndex,
     violationReasons: analysis.violationReasons,
     confidence: analysis.confidence,
     analysis: analysis.analysis,
@@ -90,7 +132,97 @@ app.use('*', async (ctx, next) => {
   );
 });
 
-app.get('/health', (ctx) => ctx.json({ status: 'ok' }));
+/**
+ * Key check without the multipart requirement, for the read routes.
+ *
+ * `rejectRequest` insists on a multipart body because both ingest routes take file
+ * uploads; a GET has no body at all, so it needs the authentication half on its own rather
+ * than a relaxed version of the whole thing.
+ */
+function rejectRead(ctx: Context) {
+  if (!API_KEY) {
+    return ctx.json({ message: 'Server is not configured with an API key.' }, 500);
+  }
+  if (!isValidApiKey(ctx.req.header('x-api-key'))) {
+    return ctx.json({ message: 'Unauthorized.' }, 401);
+  }
+  return null;
+}
+
+/** 503 when there is no database, so "empty" and "not wired up" cannot be confused. */
+function rejectWithoutDatabase(ctx: Context) {
+  if (databaseConfigured()) return null;
+  return ctx.json(
+    { message: 'No database is configured. Set DATABASE_URL and run db:migrate.' },
+    503,
+  );
+}
+
+app.get('/health', (ctx) =>
+  ctx.json({
+    status: 'ok',
+    // Whether storage is wired up, not whether it is reachable — this route must stay
+    // cheap enough to serve as a container health check, and opening a connection on
+    // every probe would both cost latency and keep a scale-to-zero database awake.
+    database: databaseConfigured() ? 'configured' : 'not-configured',
+  }),
+);
+
+/**
+ * Counters only, no rows.
+ *
+ * Separate from the list so a refresh can ask "is there anything new?" for the price of one
+ * aggregate query: an unchanged `latestId` means the rows already on screen are current and
+ * the list does not need fetching at all.
+ */
+app.get('/api/violations/counts', async (ctx) => {
+  const rejection = rejectRead(ctx) ?? rejectWithoutDatabase(ctx);
+  if (rejection) return rejection;
+
+  const counts = await getViolationCounts();
+  if (!counts) {
+    return ctx.json({ message: 'Could not read counts; see server logs.' }, 502);
+  }
+  return ctx.json(counts);
+});
+
+/** Newest first, `debug` excluded. Paginate with `?before=<id>` from the last row seen. */
+app.get('/api/violations', async (ctx) => {
+  const rejection = rejectRead(ctx) ?? rejectWithoutDatabase(ctx);
+  if (rejection) return rejection;
+
+  const limit = clampLimit(Number(ctx.req.query('limit')) || undefined);
+  const before = ctx.req.query('before') ?? null;
+  // Defaults to violations only, since that is what a dashboard shows. `?all=1` includes
+  // the clean clips, which is how the plate diagnostics get looked at.
+  const onlyViolations = ctx.req.query('all') !== '1';
+
+  const rows = await listViolations({ limit, before, onlyViolations });
+
+  return ctx.json({
+    violations: rows,
+    limit,
+    // The cursor for the next page, or null once a short page proves there are no more.
+    // Derived here rather than left to the client, which would otherwise have to know that
+    // ids are the sort key.
+    nextBefore: rows.length === limit ? rows[rows.length - 1].id : null,
+  });
+});
+
+/** The full diagnostics blob for one row, fetched on demand rather than in the list. */
+app.get('/api/violations/:id/debug', async (ctx) => {
+  const rejection = rejectRead(ctx) ?? rejectWithoutDatabase(ctx);
+  if (rejection) return rejection;
+
+  const result = await getViolationDebug(ctx.req.param('id'));
+  if (!result) {
+    return ctx.json({ message: 'Could not read that violation; see server logs.' }, 502);
+  }
+  if (!result.found) {
+    return ctx.json({ message: 'No such violation.' }, 404);
+  }
+  return ctx.json({ debug: result.debug });
+});
 
 /**
  * Frames-first ingest: the phone records a clip, pulls evenly spaced JPEGs out of it
@@ -149,6 +281,7 @@ app.post('/frames', async (ctx) => {
 
   try {
     const analysis = await analyzeFrames(frames);
+    const violationId = await persistAnalysis(analysis, clientMeta, frames.length);
 
     return ctx.json(
       analysisResponse(analysis, {
@@ -156,6 +289,9 @@ app.post('/frames', async (ctx) => {
         frameCount: frames.length,
         totalBytes,
         clientMeta,
+        // Null when storage is unconfigured or the write failed. Returned so a client can
+        // tell a stored report from one that exists only in this response.
+        violationId,
       }),
     );
   } catch (error) {
@@ -207,8 +343,13 @@ app.post('/video-process/', async (ctx) => {
   try {
     const frames = await frameExtractorService.extractFrames(tempVideoPath, FRAME_SAMPLE_COUNT);
     const analysis = await analyzeFrames(frames);
+    // No client meta on this route — it takes a bare video upload, so there is no capture
+    // time or location to record. Those columns stay null for these rows.
+    const violationId = await persistAnalysis(analysis, null, frames.length);
 
-    return ctx.json(analysisResponse(analysis, { source: 'server-video', metadata }));
+    return ctx.json(
+      analysisResponse(analysis, { source: 'server-video', metadata, violationId }),
+    );
   } catch (error) {
     console.error('video analysis failed:', error);
     return ctx.json(

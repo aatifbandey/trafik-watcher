@@ -1,0 +1,409 @@
+import sharp from 'sharp';
+import { plateDetectorService } from './plateDetectorService.js';
+import { VisionService, type PlateReadResult } from './visionService.js';
+import type { Box } from './yoloService.js';
+
+/**
+ * Stage 3: read the licence plate, as its own pass over its own images.
+ *
+ * Stages 1 and 2 answer "is there a rider" and "is there a helmet", and both are questions
+ * about a scene. A plate is not — it is a few centimetres of fine, high-frequency detail
+ * on an object that is mostly sky, tarmac and rider by area. Asking all three questions of
+ * the same picture means the plate is read from an image framed for the other two, where it
+ * spans a handful of patch tokens.
+ *
+ * So this stage builds different images: it finds the plate with a detector trained for
+ * exactly that, crops to it at the frame's *native* resolution, enlarges that crop, and
+ * asks a prompt that is only about transcription.
+ */
+
+/** Set to `0` to skip the stage entirely and fall back to the combined call's plate. */
+const PLATE_READER_ENABLED = process.env.PLATE_READER !== '0';
+
+/**
+ * How many plate crops get their own read.
+ *
+ * This is the cost knob: each is one extra vision call, though on a small image. More than
+ * a handful stops paying for itself, because the candidates are ranked and the ones past
+ * the top few are the blurred, distant frames that produce nulls.
+ */
+const PLATE_READ_FRAMES = Number(process.env.PLATE_READ_FRAMES) || 3;
+
+/**
+ * Long edge of the enlarged crop handed to the model.
+ *
+ * Enlarging adds no information, which makes this look pointless — it is not. A vision
+ * model sees fixed-size patches, so a plate 90px wide lands on roughly one patch and is
+ * unreadable no matter how clean it is. Scaling it up spreads the same glyphs across enough
+ * patches for the model to resolve them. The ceiling is about token cost, not quality.
+ */
+const PLATE_CROP_MAX_PX = Number(process.env.PLATE_CROP_MAX_PX) || 768;
+
+/** Margin around the detected plate box, as a fraction of its own size. */
+const PLATE_CROP_PADDING = Number(process.env.PLATE_CROP_PADDING) || 0.15;
+
+/**
+ * How many independent reads must agree before a plate is reported.
+ *
+ * The single most useful guard in this stage. One model reading one frame gets a character
+ * wrong often enough to matter, and a plate wrong by one character names somebody else's
+ * vehicle — the failure this codebase refuses everywhere else. Two frames produced by
+ * different moments of the clip, read in separate calls, agreeing exactly, is much stronger
+ * evidence than one confident answer.
+ */
+const PLATE_MIN_AGREEMENT = Number(process.env.PLATE_MIN_AGREEMENT) || 2;
+
+/** Padding around the vehicle box when looking for the plate inside it. */
+const PLATE_SEARCH_PADDING = Number(process.env.PLATE_SEARCH_PADDING) || 0.15;
+
+/**
+ * Long-edge cap on the image handed to the plate detector.
+ *
+ * The detector letterboxes to 640 internally, so anything past this is resized away;
+ * capping first just avoids the CPU of scaling a 4K frame on every candidate.
+ */
+const PLATE_SEARCH_MAX_PX = Number(process.env.PLATE_SEARCH_MAX_PX) || 1280;
+
+const visionService = new VisionService();
+
+export type PlateStageResult = {
+  /** The agreed plate, or null. Already through `parsePlate`. */
+  plate: string | null;
+  /** How many independent reads produced exactly this plate. */
+  agreement: number;
+  /**
+   * Which uploaded frame the reported plate was read from, or null when there is no plate.
+   *
+   * Exact, unlike the helmet verdict: each crop is read in its own call, so the winning
+   * read has one known source frame. Worth storing because it is what makes a report
+   * checkable by hand — it points at the single image a human should look at.
+   */
+  plateFrameIndex: number | null;
+  /** Whether the stage ran at all, and why not when it did not. */
+  ran: boolean;
+  skippedReason?: string;
+  debug: Record<string, unknown>;
+};
+
+type Candidate = {
+  /** Index into the frames the client uploaded, not into the rider-frame subset. */
+  frameIndex: number;
+  /** The enlarged JPEG actually sent to the model. */
+  crop: Buffer;
+  /** The plate's width in the original frame's pixels — how much real detail exists. */
+  plateWidthPx: number;
+  detectionConfidence: number;
+  sharpness: number;
+  score: number;
+};
+
+/**
+ * Edge energy, as a stand-in for "is this crop in focus".
+ *
+ * A Laplacian's variance is the standard cheap sharpness proxy: a blurred image has little
+ * high-frequency content, so the second derivative stays near zero everywhere.
+ *
+ * Caveat worth knowing: `convolve` runs in 8-bit, so negative responses clamp to zero and
+ * roughly half the Laplacian's output is discarded. That makes the absolute number
+ * meaningless, but it stays monotone enough to *order* crops from one clip, which is all
+ * this is used for.
+ */
+async function sharpnessScore(crop: Buffer): Promise<number> {
+  try {
+    const stats = await sharp(crop)
+      .greyscale()
+      .convolve({ width: 3, height: 3, kernel: [0, 1, 0, 1, -4, 1, 0, 1, 0] })
+      .stats();
+    const stdev = stats.channels[0]?.stdev ?? 0;
+    return stdev * stdev;
+  } catch {
+    // Never let a sharpness probe sink a candidate — a score of 0 just sorts it last.
+    return 0;
+  }
+}
+
+/** A padded, in-bounds region from a box, or null when it degenerates. */
+function paddedRegion(
+  box: Box,
+  frameWidth: number,
+  frameHeight: number,
+  padding: number,
+): { left: number; top: number; width: number; height: number } | null {
+  const [x1, y1, x2, y2] = box;
+  const boxWidth = x2 - x1;
+  const boxHeight = y2 - y1;
+  if (boxWidth <= 0 || boxHeight <= 0) return null;
+
+  const left = Math.max(0, Math.floor(x1 - boxWidth * padding));
+  const top = Math.max(0, Math.floor(y1 - boxHeight * padding));
+  const right = Math.min(frameWidth, Math.ceil(x2 + boxWidth * padding));
+  const bottom = Math.min(frameHeight, Math.ceil(y2 + boxHeight * padding));
+
+  const width = right - left;
+  const height = bottom - top;
+  if (width <= 0 || height <= 0) return null;
+
+  return { left, top, width, height };
+}
+
+/**
+ * Find the best plate crop in one frame, or null if there is no plate in it.
+ *
+ * The two-step shape here is the whole point of the stage. The *search* happens on a
+ * downscaled crop around the vehicle, because that is cheap and the detector only works at
+ * 640px anyway. The *extraction* then happens from the full-resolution upright frame, so
+ * the crop keeps every pixel the camera actually captured. Searching and cropping on the
+ * same downscaled image would throw away the detail this stage exists to recover.
+ */
+async function findPlateCrop(
+  frame: Buffer,
+  vehicleBox: Box | null,
+  subjectBox: Box | null,
+  frameIndex: number,
+): Promise<Candidate | null> {
+  // EXIF rotation is applied once, up front: YOLO's boxes come from an already-rotated
+  // decode, so any crop computed against the unrotated buffer would cut the wrong region
+  // out of a portrait frame.
+  const upright = await sharp(frame).rotate().toBuffer();
+  const meta = await sharp(upright).metadata();
+  const frameWidth = meta.width ?? 0;
+  const frameHeight = meta.height ?? 0;
+  if (!frameWidth || !frameHeight) return null;
+
+  // Prefer the vehicle box: the plate is bolted to the machine, and the rider-inclusive
+  // subject box is roughly twice as tall for no added plate detail.
+  const searchBox = vehicleBox ?? subjectBox;
+  const region = searchBox
+    ? paddedRegion(searchBox, frameWidth, frameHeight, PLATE_SEARCH_PADDING)
+    : null;
+
+  const searchPipeline = sharp(upright);
+  if (region) searchPipeline.extract(region);
+
+  const searchBuffer = await searchPipeline
+    .resize(PLATE_SEARCH_MAX_PX, PLATE_SEARCH_MAX_PX, {
+      fit: 'inside',
+      withoutEnlargement: true,
+    })
+    .toBuffer();
+
+  const searchMeta = await sharp(searchBuffer).metadata();
+  const searchWidth = searchMeta.width ?? 0;
+  if (!searchWidth) return null;
+
+  const detections = await plateDetectorService.detectPlates(searchBuffer);
+  const best = detections[0];
+  if (!best) return null;
+
+  // Map the box out of search-image space and back into the upright frame.
+  const regionWidth = region?.width ?? frameWidth;
+  const scale = searchWidth / regionWidth;
+  const offsetX = region?.left ?? 0;
+  const offsetY = region?.top ?? 0;
+
+  const plateBox: Box = [
+    offsetX + best.box[0] / scale,
+    offsetY + best.box[1] / scale,
+    offsetX + best.box[2] / scale,
+    offsetY + best.box[3] / scale,
+  ];
+
+  const plateRegion = paddedRegion(plateBox, frameWidth, frameHeight, PLATE_CROP_PADDING);
+  if (!plateRegion) return null;
+
+  // Native-resolution crop first — this is the image that holds whatever detail exists.
+  const native = await sharp(upright).extract(plateRegion).toBuffer();
+  const sharpness = await sharpnessScore(native);
+
+  const crop = await sharp(native)
+    .resize(PLATE_CROP_MAX_PX, PLATE_CROP_MAX_PX, {
+      fit: 'inside',
+      kernel: 'lanczos3',
+      // Enlarging is the entire point; see PLATE_CROP_MAX_PX.
+      withoutEnlargement: false,
+    })
+    .jpeg({ quality: 92 })
+    .toBuffer();
+
+  const plateWidthPx = plateBox[2] - plateBox[0];
+
+  return {
+    frameIndex,
+    crop,
+    plateWidthPx,
+    detectionConfidence: best.confidence,
+    sharpness,
+    // Both terms matter and neither alone is enough: a large blurred plate and a small
+    // sharp one are both unreadable. The square root only damps the variance's very wide
+    // range so one term cannot swamp the other. This ordering decides which crops are worth
+    // spending a call on — it never decides the plate itself.
+    score: plateWidthPx * Math.sqrt(sharpness),
+  };
+}
+
+/**
+ * The reading that enough independent reads agree on, or null.
+ *
+ * Agreement is compared on the plate with separators stripped, because the same plate comes
+ * back as "MH 12 AB 1234" and "MH12AB1234" depending on the crop, and those are the same
+ * vehicle. The reported string keeps the formatting of the most confident read in the
+ * winning group.
+ *
+ * Deliberately whole-string, not per-character. Voting character by character would let the
+ * stage assemble a plate that no read actually produced — exactly the "plausible
+ * reconstruction" this codebase refuses everywhere else. A plate here is either something a
+ * model really read more than once, or it is null.
+ */
+export function consensus(
+  reads: PlateReadResult[],
+): { plate: string | null; agreement: number; readIndex: number | null } {
+  const valid = reads.filter((read) => read.ok && read.plate);
+  if (valid.length === 0) return { plate: null, agreement: 0, readIndex: null };
+
+  const groups = new Map<string, PlateReadResult[]>();
+  for (const read of valid) {
+    const key = (read.plate as string).replace(/[^A-Z0-9]/g, '');
+    const group = groups.get(key);
+    if (group) group.push(read);
+    else groups.set(key, [read]);
+  }
+
+  let winner: PlateReadResult[] | null = null;
+  for (const group of groups.values()) {
+    if (!winner || group.length > winner.length) winner = group;
+  }
+  if (!winner) return { plate: null, agreement: 0, readIndex: null };
+
+  // With fewer successful reads than the threshold, require all of them rather than
+  // refusing outright. A null from another frame means "could not read it", which is not
+  // evidence against the frame that could — and refusing here would be stricter than the
+  // single-call behaviour this stage replaces.
+  const required = Math.min(PLATE_MIN_AGREEMENT, valid.length);
+  if (winner.length < required) return { plate: null, agreement: winner.length, readIndex: null };
+
+  const bestRead = winner.reduce((a, b) => ((b.confidence ?? 0) > (a.confidence ?? 0) ? b : a));
+  // Identity, not value: two reads of the same plate from different frames are equal by
+  // content, and indexOf on a duplicate would name the wrong frame. `reads` holds the
+  // original objects, so this finds the one actually chosen.
+  const readIndex = reads.indexOf(bestRead);
+  return { plate: bestRead.plate, agreement: winner.length, readIndex: readIndex >= 0 ? readIndex : null };
+}
+
+/**
+ * Run the plate stage over the frames YOLO found a rider in.
+ */
+export async function readPlateFromFrames(
+  frames: Array<{
+    frame: Buffer;
+    vehicleBox: Box | null;
+    subjectBox: Box | null;
+    /**
+     * This frame's position in what the client uploaded.
+     *
+     * Passed in rather than inferred from this array's own order, because the caller hands
+     * over only the frames YOLO found a rider in. Numbering those 0..n would produce an
+     * index that cannot be matched to any uploaded frame — useless for pointing a human at
+     * the image a plate came from. Falls back to the array position when absent.
+     */
+    frameIndex?: number;
+  }>,
+): Promise<PlateStageResult> {
+  if (!PLATE_READER_ENABLED) {
+    return {
+      plate: null,
+      agreement: 0,
+      plateFrameIndex: null,
+      ran: false,
+      skippedReason: 'PLATE_READER=0',
+      debug: {},
+    };
+  }
+
+  if (!(await plateDetectorService.available())) {
+    return {
+      plate: null,
+      agreement: 0,
+      plateFrameIndex: null,
+      ran: false,
+      skippedReason: plateDetectorService.reason ?? 'plate detector unavailable',
+      debug: {},
+    };
+  }
+
+  // Detection is local and cheap, so every rider frame is searched. Being selective here
+  // would mean guessing which frame has the best plate before having looked at any of them,
+  // which is the guess this stage is designed to stop making.
+  const found = await Promise.all(
+    frames.map((entry, index) =>
+      findPlateCrop(
+        entry.frame,
+        entry.vehicleBox,
+        entry.subjectBox,
+        entry.frameIndex ?? index,
+      ).catch(() => null),
+    ),
+  );
+
+  const candidates = found
+    .filter((entry): entry is Candidate => entry !== null)
+    .sort((a, b) => b.score - a.score);
+
+  if (candidates.length === 0) {
+    return {
+      plate: null,
+      agreement: 0,
+      plateFrameIndex: null,
+      ran: true,
+      debug: {
+        framesSearched: frames.length,
+        platesDetected: 0,
+        readsAttempted: 0,
+      },
+    };
+  }
+
+  const chosen = candidates.slice(0, PLATE_READ_FRAMES);
+
+  // In parallel: these are independent questions about independent images, and running them
+  // in sequence would add a full round trip per candidate to every report.
+  const reads = await Promise.all(chosen.map((candidate) => visionService.readPlate(candidate.crop)));
+
+  const { plate, agreement, readIndex } = consensus(reads);
+
+  // `reads` and `chosen` are built by parallel maps over the same array, so index i of one
+  // is the read of candidate i of the other.
+  const plateFrameIndex = readIndex === null ? null : chosen[readIndex]?.frameIndex ?? null;
+
+  return {
+    plate,
+    agreement,
+    plateFrameIndex,
+    ran: true,
+    debug: {
+      framesSearched: frames.length,
+      platesDetected: candidates.length,
+      readsAttempted: chosen.length,
+      plateFrameIndex,
+      minAgreement: PLATE_MIN_AGREEMENT,
+      cropMaxPx: PLATE_CROP_MAX_PX,
+      candidates: chosen.map((candidate) => ({
+        frameIndex: candidate.frameIndex,
+        // The number to look at when plates come back null: below roughly 60-80px there is
+        // not enough detail in the source for any reader to recover, and the fix is the
+        // capture (get closer, zoom), not the prompt.
+        plateWidthPx: Math.round(candidate.plateWidthPx),
+        detectionConfidence: Number(candidate.detectionConfidence.toFixed(3)),
+        sharpness: Math.round(candidate.sharpness),
+        cropBytes: candidate.crop.length,
+      })),
+      reads: reads.map((read) => ({
+        ok: read.ok,
+        plate: read.plate,
+        rejected: read.rejected,
+        confidence: read.confidence,
+        note: read.note,
+        error: read.error,
+      })),
+    },
+  };
+}

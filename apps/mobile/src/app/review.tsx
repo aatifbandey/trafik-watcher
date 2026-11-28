@@ -29,6 +29,7 @@ export default function ReviewScreen() {
     videoUri?: string;
     durationMs?: string;
     zoom?: string;
+    lens?: string;
   }>();
 
   const videoUri = params.videoUri ?? '';
@@ -36,6 +37,9 @@ export default function ReviewScreen() {
   // Router params are always strings, and `|| 0` would also swallow a genuine 0 — which is
   // the common case, so it has to survive as 0 rather than become NaN.
   const zoom = Number.isFinite(Number(params.zoom)) ? Number(params.zoom) : 0;
+  // Record screen sends '' when no lens was selected; undefined keeps it out of the meta
+  // entirely rather than reporting an empty string as if it were a lens name.
+  const lens = params.lens ? params.lens : undefined;
   const frameCount = frameCountForDuration(durationMs);
 
   const [phase, setPhase] = useState<Phase>({ kind: 'extracting', done: 0, total: frameCount });
@@ -70,6 +74,7 @@ export default function ReviewScreen() {
         durationMs,
         frameTimesMs: extracted.map((frame) => frame.timeMs),
         zoom,
+        lens,
       });
 
       setPhase({ kind: 'done', report });
@@ -79,7 +84,7 @@ export default function ReviewScreen() {
         message: error instanceof Error ? error.message : 'Something went wrong.',
       });
     }
-  }, [videoUri, durationMs, frameCount, zoom]);
+  }, [videoUri, durationMs, frameCount, zoom, lens]);
 
   useEffect(() => {
     if (hasRunRef.current) return;

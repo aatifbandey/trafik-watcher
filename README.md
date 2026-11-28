@@ -17,12 +17,16 @@ apps/
    scales with clip length, 3 to 12.
 2. `POST /frames` runs the local YOLOv8n model over each frame. If no frame holds both a
    person and a vehicle, the request returns there and the vision model is never called.
-3. The frames YOLO *did* find a rider in are downscaled and up to `VISION_MAX_FRAMES` of
-   them (spread across the clip) go to the vision model in one request, which answers all
-   three questions at once: is a helmet being worn, how many people are on the two-wheeler,
-   and what the plate reads.
-4. A clip is a violation if either rule is broken. `violationReasons` says which — it can
-   hold both.
+3. The frames YOLO *did* find a rider in are cropped to the vehicle, downscaled, and up to
+   `VISION_MAX_FRAMES` of them (spread across the clip) go to the vision model in one
+   request, which answers the scene questions: is a helmet being worn, and how many people
+   are on the two-wheeler.
+4. In parallel, the **plate stage** runs over the same rider frames: a licence-plate
+   detector locates the plate, the frame is cropped to it at native resolution and enlarged,
+   and each of the best few crops gets its own transcription-only call. A plate is reported
+   only when independent reads agree.
+5. A clip is a violation if either rule is broken. `violationReasons` says which — it can
+   hold both. The plate never affects it.
 
 ### Who counts the riders
 
@@ -43,9 +47,56 @@ violation, which is why the overloading check uses a narrower class list
 
 ### Reading the number plate
 
-The same vision-model call transcribes the plate — there is no separate OCR stage and no
-plate detector. YOLO cannot help: COCO's 80 classes contain no licence plate, so it has no
-way to even locate one.
+The plate gets its own stage, because it is not the same kind of question as the other two.
+
+Helmets and rider counts are questions about a scene, and a frame framed for them works
+fine. A plate is a few centimetres of fine, high-frequency detail on an object that is
+mostly sky, tarmac and rider by area — read out of a scene-framed image, it spans a handful
+of patch tokens and the model is guessing. So the plate stage builds its own images:
+
+1. **Locate.** `plateDetectorService.ts` runs a YOLOv9-t trained on licence plates over the
+   region around the vehicle. COCO's 80 classes contain no plate, so `yolov8n.onnx` cannot
+   do this — it finds the motorcycle, not the plate on it.
+2. **Crop at native resolution.** The search runs on a downscaled crop (the detector works
+   at 640px anyway), but the extraction happens from the full-resolution frame, so the crop
+   keeps every pixel the camera captured. Searching and cropping on the same downscaled
+   image would discard the detail the stage exists to recover.
+3. **Enlarge.** The crop is scaled up to `PLATE_CROP_MAX_PX` with lanczos. This adds no
+   information, which makes it look pointless — it is not. A vision model sees fixed-size
+   patches, so a plate 90px wide lands on roughly one patch and is unreadable however clean
+   it is. Enlarging spreads the same glyphs over enough patches to resolve them.
+4. **Read, several times.** The best few crops are ranked by `plateWidthPx × √sharpness` and
+   each gets its own call with a prompt that is only about transcription — no helmets, no
+   rider counting, no instructions about which vehicle to pick.
+5. **Agree, or report nothing.** See below.
+
+Why `vehicleBox` and not `subjectBox`: the crop for the helmet question has to include the
+rider, and a rider is roughly twice the height of the bike. Unioning them doubles the crop
+height and halves the resolution the plate gets, for no added plate detail. `inspectFrame`
+returns both boxes so each stage takes the trade-off it wants.
+
+#### Agreement
+
+**A plate is reported only when more than one independent read produces exactly the same
+characters** (`PLATE_MIN_AGREEMENT`, default 2). One model reading one frame gets a
+character wrong often enough to matter, and a plate wrong by one character names somebody
+else's vehicle. Two different moments of the clip, read in separate calls, agreeing exactly,
+is far stronger evidence than one confident answer.
+
+Agreement is compared with separators stripped, so `MH 12 AB 1234` and `MH12AB1234` count as
+the same vehicle. It is deliberately **whole-string, never per-character**: voting character
+by character would let the server assemble a plate that no read actually produced, which is
+the plausible-reconstruction failure this codebase refuses everywhere else.
+
+When fewer reads succeed than the threshold, the surviving ones must all agree rather than
+the stage refusing outright — a `null` from another frame means "could not read it", which
+is not evidence against the frame that could, and refusing there would be stricter than the
+single-call behaviour this replaced.
+
+If the stage finds no plate, the combined call's own reading is used as a fallback. That
+costs nothing extra — it is the same request that answers the helmet question — and it still
+covers angled or partly occluded plates the detector misses. `debug.plateStage.source` says
+which one produced the answer.
 
 The plate is the only field in the report that names a specific person's vehicle, so it is
 held to a stricter rule than the rest: **a partial read is reported as no read.** The prompt
@@ -67,35 +118,41 @@ field null, so the server has a plate it will not use and the user is told it wa
 unreadable. Five clauses pushing toward `null` plus a separate instruction to describe the
 plate made that outcome likely, and a model can satisfy both at once by hedging the field.
 
-Expect this to come back `null` often. A plate is a small, high-frequency detail on a moving
-vehicle, and three things in the pipeline work against it:
+#### When it still comes back null
 
-- `VISION_FRAME_MAX_PX` downscales each frame before it is sent. At the local default of
-  `640` a plate is usually a handful of pixels tall and genuinely unreadable; `1024` (the
-  deployed setting) is the practical floor, and raising it further costs prefill tokens
-  quadratically.
-- Phone video is 720p, and motion blur lands hardest on exactly the high-contrast fine
-  detail a plate consists of.
-- A plate is only legible from behind or in front. A clip shot from the side has none.
+Some causes are upstream of anything the server can do, and the debug payload is built to
+tell them apart rather than leaving you guessing:
 
-To counter that, frames are **cropped to the vehicle before being sent**. YOLO already
-produces boxes in the original frame's coordinates, so `inspectFrame` returns a
-`subjectBox` — the chosen vehicle unioned with whoever is riding it, padded by 20% — and
-`prepareForVision` crops to it before the downscale.
+- **`debug.plateStage.candidates[].plateWidthPx`** — the plate's width in the frame's own
+  pixels. This is the first number to read. Below roughly 60–80px there is not enough detail
+  in the capture for any reader to recover, and the fix is the capture (get closer, zoom
+  before recording), not the prompt or the model.
+- **`debug.yolo.frameSizes`** — what the phone actually uploaded. This is the ceiling on
+  everything downstream. It is reported because it cannot be read off the client code:
+  expo-camera documents its `videoQuality` resolution tiers (`2160p`/`1080p`/`720p`/`480p`)
+  as **Android only**, so what an iPhone really records is a question only the pixels
+  answer.
+- **`debug.plateStage.reads[]`** — each read's `plate`, `rejected`, `confidence` and `note`.
+  Several non-null reads that disagree means the agreement rule did its job and the capture
+  was marginal; all-null reads with a healthy `plateWidthPx` points at the model.
+- **`debug.plateStage.platesDetected: 0`** — the detector never found a plate. Usually the
+  plate is not in shot: it is only legible from behind or in front, and a clip shot from the
+  side has none.
 
-This is close to free. The frame is capped at `VISION_FRAME_MAX_PX` either way, so the
-token cost is unchanged; what changes is what those pixels are of. On a test frame a
-subject occupying 4% of the image became 51% of what the model sees, which is about 3.5x
-the linear resolution on the plate. A small crop is deliberately *enlarged* to the cap,
-because the glyphs have to span enough patches for the model to read them at all.
+Motion blur is the other upstream limit, and it lands hardest on exactly the high-contrast
+fine detail a plate consists of. The stage counters it by *selecting* rather than averaging:
+candidates are ranked by sharpness as well as size, so the sharpest moment of the clip is
+what gets read, instead of whichever frames happened to fall on an even spacing.
 
-Set `VISION_CROP_TO_SUBJECT=0` to go back to whole frames. `debug.vision.croppedToSubject`
-reports how many frames were actually cropped — fewer than `framesSentToVision` means YOLO
-found a rider but no vehicle box, or the subject already filled the frame.
+Frames are still cropped to the subject for the helmet call, which is close to free: the
+frame is capped at `VISION_FRAME_MAX_PX` either way, so the token cost is unchanged; what
+changes is what those pixels are of. On a test frame a subject occupying 4% of the image
+became 51% of what the model sees. Set `VISION_CROP_TO_SUBJECT=0` to go back to whole
+frames; `debug.vision.croppedToSubject` reports how many were actually cropped.
 
 The remaining lever is the model. A 4-bit 7B running locally is the weakest OCR of the
-options here; the hosted 235B reads plates markedly better and is fast enough to afford
-`VISION_FRAME_MAX_PX=1024` or more. If plates matter, that is the switch to make.
+options here; the hosted 235B reads plates markedly better. If plates matter, that is the
+switch to make.
 
 Known limitation: YOLOv8n letterboxes every frame into 640x640, so a very tall image loses
 a lot of detail — a 960x2133 test photo was detected as `person` but its motorcycle was
@@ -107,10 +164,14 @@ less extreme but affected by the same thing.
 **API** (needs `.env` at the repo root — see `.env.example`):
 
 ```bash
-pnpm install          # installs apps/web-api only
-pnpm api              # binds 0.0.0.0:3000
-pnpm vision  # run vision server
+pnpm install                          # installs apps/web-api only
+pnpm --filter web-api db:migrate      # once, if DATABASE_URL is set
+pnpm api                              # binds 0.0.0.0:3000
+pnpm vision                           # run vision server
 ```
+
+`DATABASE_URL` is optional — without it the API runs exactly as before, analysing and
+returning reports without keeping them. See [Storing reports](#storing-reports).
 
 **Mobile app** (installs separately — see `apps/mobile/README.md` for why):
 
@@ -122,9 +183,40 @@ pnpm mobile                              # then open in Expo Go on a real phone
 
 ## Camera zoom
 
-The record screen zooms by pinch, or by the +/− buttons on the right edge. Both drive
-`CameraView`'s `zoom` prop, and the chosen level travels with the clip into
-`debug.clientMeta.zoom`.
+The record screen frames the shot automatically before recording starts, and you can then
+adjust by pinch or by the +/− buttons on the right edge. The chosen level travels with the
+clip into `debug.clientMeta.zoom`, alongside `debug.clientMeta.lens`.
+
+### Auto-zoom
+
+Framing happens **before** `recordAsync`, not during it, with a short pre-roll — which is
+what makes the question of mid-recording zoom support moot rather than load-bearing.
+
+Two mechanisms, preferred in this order:
+
+1. **Telephoto lens (iOS).** `getAvailableLensesAsync()` is queried for
+   `AVCaptureDeviceTypeBuiltInTelephotoCamera`, and `selectedLens` switches to it if
+   present. This is true optical magnification: it *resolves* detail that digital zoom can
+   only enlarge, which is exactly the distinction a plate turns on. No digital zoom is
+   stacked on top (`AUTO_ZOOM_WITH_TELEPHOTO = 0`) — the goal is already met by better
+   means, and compounding it would only narrow the field of view further.
+2. **Digital zoom**, `AUTO_ZOOM_DIGITAL = 0.3`, on Android and on iPhones with no
+   telephoto. `selectedLens` and `getAvailableLensesAsync` are both iOS-only, so there is
+   no lens path on Android at all.
+
+Switching lenses tears down and rebuilds the capture session, so the code waits for
+`onCameraReady` to fire a *second* time before recording — bounded by a timeout, since
+nothing documents that it re-fires. Starting `recordAsync` mid-reconfiguration is the
+failure that wait exists to avoid.
+
+The on-screen pill names whichever fired — the lens's own `localizedName`, or the digital
+percentage. They look identical through the viewfinder and behave differently, so the
+distinction is worth the pixels.
+
+**The trade to watch:** a tighter frame is easier to lose a moving rider out of. A clip
+with no rider in it is gated out by YOLO and produces *no report at all*, which is worse
+than a report with an unreadable plate. That is why the digital default is modest and why
+`AUTO_ZOOM_DIGITAL` lives in `config.ts` where it is easy to tune against real footage.
 
 Zoom is worth having here for a specific reason: YOLO letterboxes every frame to 640x640 and
 the vision model gets frames capped at `VISION_FRAME_MAX_PX`, so a vehicle that fills more
@@ -147,11 +239,10 @@ Pinch needs `react-native-gesture-handler` (in Expo Go, so no development build)
 `GestureHandlerRootView` wrapper in `src/app/_layout.tsx`. Without that wrapper the gesture
 silently never fires on Android.
 
-Unverified: this screen starts recording as soon as the preview is ready, so zoom is only
-ever changed *during* a recording, and the expo-camera docs say nothing about whether that
-is supported on both platforms. If zoom turns out not to take effect mid-recording, the fix
-is a short pre-roll — hold the preview with a "Start" tap so framing happens before
-`recordAsync` is called.
+Manual pinch and +/− still work *during* a recording, and that path remains unverified for
+the same reason as before — the expo-camera docs say nothing about whether a `zoom` change
+takes effect mid-recording. Auto-zoom no longer depends on the answer, because it applies
+its framing before `recordAsync` is called.
 
 ## Deploying the API (Google Cloud Run)
 
@@ -173,13 +264,30 @@ gcloud config set project <PROJECT_ID>
 gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com
 ```
 
-Put the two secrets in Secret Manager rather than in the deploy command, where they would
-be visible in the console and in your shell history:
+Put the secrets in Secret Manager rather than in the deploy command, where they would be
+visible in the console and in your shell history. The database URL belongs here too — it
+contains a password:
 
 ```bash
 printf '%s' 'a-long-random-string'  | gcloud secrets create trafik-api-key   --data-file=-
 printf '%s' 'sk-or-v1-your-key'     | gcloud secrets create openrouter-token --data-file=-
+printf '%s' 'postgresql://...'      | gcloud secrets create trafik-database-url --data-file=-
 ```
+
+Each secret needs `roles/secretmanager.secretAccessor` granted to the service's runtime
+account, or the revision fails to start — including any secret added later, which is the
+easy one to forget:
+
+```bash
+gcloud secrets add-iam-policy-binding trafik-database-url \
+  --member "serviceAccount:<PROJECT_NUMBER>-compute@developer.gserviceaccount.com" \
+  --role roles/secretmanager.secretAccessor
+```
+
+Run `db:migrate` from your own machine against the same `DATABASE_URL` before the first
+deploy that uses it. The container does not apply DDL on boot, on purpose: cold starts
+would race each other to alter the same table, and a schema change would ship silently
+with a deploy instead of being a step someone ran and watched.
 
 Then deploy. `--source .` builds on Google's amd64 workers, which avoids the architecture
 trap described at the top of the `Dockerfile`:
@@ -191,7 +299,7 @@ gcloud run deploy trafik-watcher \
   --allow-unauthenticated \
   --cpu 2 --memory 2Gi \
   --concurrency 4 --max-instances 3 --timeout 300 \
-  --set-secrets "API_KEY=trafik-api-key:latest,VISION_API_TOKEN=openrouter-token:latest" \
+  --set-secrets "API_KEY=trafik-api-key:latest,VISION_API_TOKEN=openrouter-token:latest,DATABASE_URL=trafik-database-url:latest" \
   --set-env-vars "VISION_API_URL=https://openrouter.ai/api/v1/chat/completions,VISION_API_MODEL=qwen/qwen3-vl-235b-a22b-instruct,VISION_MAX_FRAMES=6,VISION_FRAME_MAX_PX=1024,VISION_TIMEOUT_MS=90000"
 ```
 
@@ -237,26 +345,151 @@ to Railway; Railway reads them and ignores the `Dockerfile`'s Cloud Run specific
 
 | Route | Body | Notes |
 | --- | --- | --- |
-| `GET /health` | — | `{ "status": "ok" }` |
+| `GET /health` | — | `{ "status": "ok", "database": "configured" \| "not-configured" }` |
 | `POST /frames` | multipart, repeated `frames` field + optional `meta` JSON | What the mobile app uses. Max 12 frames, 2 MB each, 12 MB total. |
 | `POST /video-process/` | multipart, `file` field | Whole-video ingest; the server does the ffmpeg sampling. Max 2 MB, so not usable from a phone. |
+| `GET /api/violations/counts` | — | Totals plus `latestId`. Answers "is there anything new?" without fetching rows. |
+| `GET /api/violations` | `?limit=50&before=<id>&all=1` | Newest first, `debug` excluded. Violations only unless `all=1`. |
+| `GET /api/violations/:id/debug` | — | The full diagnostics blob for one row, fetched on demand. |
 
-Both ingest routes require an `x-api-key` header matching `API_KEY`, and both return the
-same analysis shape:
+Every route except `/health` requires an `x-api-key` header matching `API_KEY`. The read
+routes answer `503` when `DATABASE_URL` is unset, so "nothing recorded yet" and "storage
+was never wired up" cannot be mistaken for each other.
+
+Both ingest routes return the same analysis shape:
 
 ```json
 {
   "human": true, "ridingVehicle": true, "helmet": false, "helmetChecked": true,
   "personCount": 3, "maxRiders": 2, "overloaded": true,
   "plate": "MH 12 AB 1234", "plateDiscarded": false,
+  "plateSource": "plate-stage", "plateFrameIndex": 3,
   "violation": true, "violationReasons": ["no-helmet", "overloaded"],
-  "confidence": 0.82, "analysis": "…", "debug": { }
+  "confidence": 0.82, "analysis": "…",
+  "violationId": "01JDQ8S7F3K9M2P5R8T1V4W6X0", "debug": { }
 }
 ```
 
 `violation` is the OR of the rules; `violationReasons` is why. `personCount`, `plate` and
 `helmetChecked` are `null`/`false` when the vision model did not answer — in that case
 `violation: false` means "not checked", not "clean".
+
+`violationId` is the stored row's id, or `null` when storage is unconfigured or the write
+failed. It is the only way a client can tell a report that was kept from one that exists
+only in that response.
+
+## Storing reports
+
+Reports go to Postgres. Without `DATABASE_URL` the API behaves exactly as it did before
+storage existed: clips are still analysed and returned, just not kept. Nothing about
+storage can fail a request — a clip costs real money and up to ninety seconds of
+vision-model time, so a dropped row is logged while the response still goes out.
+
+```bash
+# once, and after any change to apps/web-api/src/db/schema.sql
+pnpm --filter web-api db:migrate
+
+# no database needed; checks ids, validation, summaries, and the SQL under pg-mem
+pnpm --filter web-api test:db
+```
+
+**Where to host it.** Any Postgres works — only `DATABASE_URL` changes. The connection
+string contains a password, so on Cloud Run it belongs in Secret Manager alongside
+`VISION_API_TOKEN`.
+
+| | |
+| --- | --- |
+| **Neon** | Free tier, auto-suspends and **auto-resumes on connect**. Use its *pooled* endpoint. |
+| **Supabase** | Also fine, but a free project is **paused after ~7 days of low activity** and needs a manual unpause from the dashboard. See below. |
+| **Cloud SQL** | Works, but bills for an always-on instance, which cancels out Cloud Run scaling to zero. |
+
+Either pooled option suits Cloud Run, where every container instance opens its own pool
+and instances come and go constantly.
+
+### If you use Supabase
+
+**Use two different connection strings.** Take the **Transaction pooler** string (port
+`6543`) for `DATABASE_URL` — that is the mode built for many short-lived connections, which
+is exactly what Cloud Run produces. But run `db:migrate` against the **direct or session**
+string (port `5432`), because DDL in a transaction is what the session mode is for.
+
+The transaction pooler does not support *named* prepared statements. That is fine here:
+`pool.query(sql, params)` sends unnamed ones, so nothing needs disabling — but do not add a
+`name` to a query object.
+
+**RLS is on for this table, and it has to be.** Supabase publishes the `public` schema over
+an HTTP API governed by row-level security, so a table here with RLS *off* is readable by
+anyone with the anon key — a key designed to ship inside client code. `schema.sql` therefore
+ends with `alter table violations enable row level security;` and defines no policies, which
+denies every row to every role except the table's owner. The owner is whoever ran the
+migration, which is the role the API connects as, so the API is unaffected. If you ever
+point the API at a separate lower-privileged role, add a policy for it rather than turning
+RLS off — the symptom will be an API that stores reports and lists none.
+
+### The table holds every clip, not only the violations
+
+It is named `violations` but a row is written for each analysed clip, with a `violation`
+boolean the dashboard filters on. Keeping only the positives would throw away the
+denominator — "the detector found nothing" would be indistinguishable from "nobody
+recorded anything" — and the clips that *fail* are the ones carrying the diagnostics worth
+reading. `?all=1` on `GET /api/violations` is how you see them.
+
+### Ids are ULIDs
+
+`id` is a 26-character ULID generated by the application, not a serial or a UUID. Its
+leading 48 bits are a millisecond timestamp, so it sorts lexicographically by creation
+time: `order by id desc` is the newest-first ordering with no second index, and `id <
+cursor` is stable keyset pagination that does not skip or repeat rows as new ones arrive.
+A serial would leak the row count to anyone who saw one id; a v4 UUID would sort randomly.
+
+Stored as `text` with a `CHECK`, deliberately not `char(26)` — `char(n)` blank-pads a
+short value instead of rejecting it, and then compares equal to things it is not.
+
+### Which frame?
+
+Three frame columns, and they do not mean the same kind of thing:
+
+| Column | Meaning |
+| --- | --- |
+| `frame_count` | How many frames the client uploaded. |
+| `rider_frame_indexes` | Frames YOLO found a rider on a vehicle in. |
+| `violation_frame_indexes` | The frames the verdict was **based on** — those sent to the vision model. |
+| `plate_frame_index` | The frame the reported plate was actually read from. Exact. |
+
+`violation_frame_indexes` is an evidence set, **not** "the frame where the violation
+happened". The vision model is handed a batch of frames and returns one verdict for the
+batch with no per-frame attribution, so a single culpable frame is not something this
+pipeline knows; naming one would be inventing it. Pinning it down would cost one vision
+call per frame instead of one per clip.
+
+`plate_frame_index` *is* exact, because plate crops are read one call each, so the winning
+read has a known origin — which is what makes a plate checkable by hand.
+
+### Columns that nothing fills yet
+
+Three were asked for and are in the schema, but no code populates them:
+
+- **`latitude` / `longitude` / `location_accuracy_m`** — the mobile app does not request
+  location permission, so no coordinates are sent. Needs `expo-location` on the capture
+  side. The server already validates and stores them if they appear in `meta`.
+- **`file_url_path` / `thumbnail_path`** — the phone extracts frames on-device and uploads
+  only those, so the video never leaves it. Filling these needs either video upload from
+  the app or the server saving the frames it already receives to object storage.
+- **`captured_by`** — defaults to `'admin'`. Worth being blunt: the API authenticates with
+  one shared key that every install of the app carries, so this is whatever the submitter
+  claimed, not a verified identity. **It is not an audit trail** and must not be presented
+  as one until there are per-user credentials.
+
+`summary` is assembled from the verdict by the server, not written by a model: a second
+vision call to summarise facts already in hand would cost money per report and could
+contradict the columns beside it. `model_notes` is the model's own prose — useful to a
+human reading one report, never something to parse or filter on.
+
+### Privacy
+
+Plate numbers are personal data, and `violations` is a list of identifiable vehicles with
+times and (eventually) locations. The dashboard that reads this must not be reachable with
+the same key that is baked into the mobile bundle.
 
 ## Vision model
 
@@ -315,6 +548,46 @@ equally well if you can download it: point `VISION_API_URL` at
 | `VISION_CROP_TO_SUBJECT` | `1` | Crop frames to the vehicle and riders. `0` sends whole frames. |
 | `MAX_RIDERS` | `2` | People allowed on one two-wheeler. Above this is a violation. |
 
+Plate stage:
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `PLATE_READER` | `1` | `0` skips the stage and falls back to the combined call's plate. |
+| `PLATE_READ_FRAMES` | `3` | How many plate crops get their own read. The cost knob — each is one extra call. |
+| `PLATE_MIN_AGREEMENT` | `2` | Independent reads that must match exactly before a plate is reported. |
+| `PLATE_CROP_MAX_PX` | `768` | Long edge the plate crop is enlarged to. |
+| `PLATE_CROP_PADDING` | `0.15` | Margin around the detected plate box. |
+| `PLATE_DETECT_CONFIDENCE` | `0.25` | Detector score floor. Low on purpose: a missed plate costs the report, a false positive costs one crop the prompt then declines to read. |
+| `PLATE_SEARCH_PADDING` | `0.15` | Margin around the vehicle box when searching for the plate. |
+| `PLATE_SEARCH_MAX_PX` | `1280` | Long-edge cap on the image handed to the detector. |
+
+The stage adds up to `PLATE_READ_FRAMES` vision calls per report, but on small images —
+a 768px crop is a few hundred input tokens against the several thousand the frame batch
+costs. It runs in parallel with the helmet call, so it adds little wall-clock time.
+
+### Models
+
+| File | What | Source |
+| --- | --- | --- |
+| `models/yolov8n.onnx` | Rider/vehicle gate and subject boxes, 80 COCO classes | Ultralytics YOLOv8n |
+| `models/yolo-v9-t-640-license-plates-end2end.onnx` | Plate localisation, single class | [ankandrew/open-image-models](https://github.com/ankandrew/open-image-models) (MIT), `yolo-v9-t-640-license-plates-end2end` |
+
+Both are committed rather than downloaded at build time, and `COPY apps/web-api` in the
+Dockerfile picks them up — the paths are resolved relative to the compiled module's own URL,
+so they must keep the layout they have in the repo.
+
+The plate model is exported **end2end**, meaning NMS is inside the graph: its output is
+`[N, 7]` rows of `[batch_index, x1, y1, x2, y2, class_id, score]`, already suppressed,
+rather than the raw anchor grid `yolov8n.onnx` returns. The class and score columns are
+adjacent and the model has one class, so reading them the wrong way round would score every
+detection at 0 and silently find nothing — which looks exactly like a model that does not
+work. If the stage is ever ported or the weights swapped, check that ordering first.
+
+If the weights are missing or fail to load, the stage reports itself unavailable through
+`debug.plateStage.skippedReason` and the pipeline falls back to the combined call. A missing
+model never turns an upload into a 500 — the helmet and rider-count verdicts do not depend
+on it.
+
 The vision defaults are sized for the local 7B model, where prefill over image patches is
 the whole cost. A hosted model is fast enough to afford more — `6` / `1024` on Cloud Run,
 which is what actually improves both the helmet call and the rider count.
@@ -324,6 +597,18 @@ pillion is the common rule, but not a universal one.
 
 ## Not built yet
 
-- Nothing is persisted. No violation history, no stored evidence, no users.
+- **No evidence is stored.** Reports are persisted (see
+  [Storing reports](#storing-reports)) but the images are not: the clip never leaves the
+  phone and the frames are discarded after analysis. A violation row with no picture is
+  unverifiable, which is the next thing worth fixing — object storage plus
+  `file_url_path`/`thumbnail_path`, which already exist as columns.
+- **No capture location.** `latitude`/`longitude` are in the schema and validated on the
+  way in, but the app does not request location permission, so they are always null.
+- **No dashboard.** `GET /api/violations` and `/api/violations/counts` exist for it;
+  nothing consumes them yet. It refreshes on a button, not on a timer — a managed Postgres
+  that scales to zero bills for being awake, and a tab polling on an interval would keep it
+  awake around the clock for nobody's benefit.
 - The analysis is synchronous, so a request is held open for the whole model round trip.
-- One shared API key for every client; it ships inside the app bundle.
+- One shared API key for every client; it ships inside the app bundle. That also means
+  `captured_by` records a claim, not a verified identity, and that the read routes are not
+  safe to expose to a browser with that key.

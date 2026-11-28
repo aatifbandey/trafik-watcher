@@ -39,6 +39,24 @@ export type VisionProviderResult = {
   };
 };
 
+/** One model's answer about one plate crop. */
+export type PlateReadResult = {
+  /** True only when the model was reached and returned parseable JSON. */
+  ok: boolean;
+  /** The plate as accepted by `parsePlate`, or null when it was absent or refused. */
+  plate: string | null;
+  /**
+   * What the model offered when `parsePlate` threw it away. The same distinction the
+   * combined call records: "nothing was legible" and "a guess was refused" need different
+   * fixes, and only the server can tell them apart.
+   */
+  rejected?: string;
+  confidence?: number;
+  /** The model's own stated uncertainty, kept out of `plate` by the prompt. */
+  note?: string;
+  error?: string;
+};
+
 type ChatContentPart =
   | { type: 'text'; text: string }
   | { type: 'image_url'; image_url: { url: string } };
@@ -78,6 +96,31 @@ const PROMPT = 'These are sample frames from a video clip that a local YOLO mode
   + 'plate affect it. '
   + 'In "analysis", say how many riders you counted and how sure you are of that count, and if you '
   + 'read a plate, say which frame it was legible in and how confident you are of the reading.';
+
+/**
+ * The plate stage's prompt. Deliberately about one thing.
+ *
+ * The combined prompt above has to balance three questions at once, and the plate is the
+ * only one of them that turns on fine detail rather than scene understanding. By the time
+ * this runs, the image is a tight crop of one plate filling the frame, so every sentence
+ * about riders, helmets and which vehicle to pick is not just unnecessary but misleading —
+ * there is no vehicle in the picture to find.
+ */
+const PLATE_PROMPT = 'This image is a close crop of a single vehicle licence plate, enlarged. '
+  + 'Transcribe the registration characters on it and nothing else. '
+  + 'Respond with JSON only (no markdown, no commentary), matching exactly this shape: '
+  + '{"plate": string or null, "confidence": number between 0 and 1, "note": string}. '
+  + '"plate" is the characters exactly as they appear, in reading order. '
+  + 'If the plate is stacked on two lines, transcribe the top line, then a single space, '
+  + 'then the bottom line. '
+  + 'Ignore anything that is not part of the registration itself: country or state badges, '
+  + 'hologram stickers, dealer names, slogans, screw heads and the frame around the plate. '
+  + 'Use null — not a partial string — if the crop does not contain a readable plate, if it '
+  + 'is too blurred or too small to read, or if you can make out only some of the characters. '
+  + 'Do not infer missing characters from the plate format, the region, or what would look '
+  + 'plausible: a plate with one character wrong identifies somebody else\'s vehicle, which '
+  + 'is worse than reporting none. '
+  + 'Put any uncertainty in "note", never in "plate".';
 
 function extractJson(content: string): Record<string, unknown> | null {
   const fenced = content.match(/```(?:json)?\s*([\s\S]*?)```/i);
@@ -191,16 +234,106 @@ export class VisionService {
       };
     }
 
+    const result = await this.complete(PROMPT, frames);
+
+    if (!result.ok) {
+      return {
+        ok: false,
+        human: false,
+        ridingVehicle: false,
+        helmet: false,
+        violation: false,
+        plate: null,
+        confidence: 0,
+        analysis: result.error,
+        debug,
+      };
+    }
+
+    const parsed = result.json;
+
+    // Left undefined unless the model returned a finite, non-negative number. A model
+    // that omits the field or answers "a few" must not be read as a count of zero.
+    const rawCount = Number(parsed.personCount);
+    const personCount =
+      Number.isFinite(rawCount) && rawCount >= 0 ? Math.round(rawCount) : undefined;
+
+    const plate = parsePlate(parsed.plate);
+    const plateRejected =
+      plate === null && typeof parsed.plate === 'string' && parsed.plate.trim()
+        ? parsed.plate.trim().slice(0, 40)
+        : undefined;
+
+    return {
+      ok: true,
+      human: Boolean(parsed.human ?? false),
+      ridingVehicle: Boolean(parsed.ridingVehicle ?? false),
+      helmet: Boolean(parsed.helmet ?? false),
+      violation: Boolean(parsed.violation ?? false),
+      personCount,
+      plate,
+      confidence: Number(parsed.confidence ?? 0),
+      analysis: String(parsed.analysis ?? 'Vision API returned a JSON answer.'),
+      debug: plateRejected ? { ...debug, plateRejected } : debug,
+    };
+  }
+
+  /**
+   * Read a plate off one tight, enlarged crop.
+   *
+   * Separate from `inspectFrames` because it is a separate question asked of a separate
+   * image. The caller runs several of these over different frames and only trusts a reading
+   * that more than one of them agrees on, which is why this returns exactly what the model
+   * said about this one crop and makes no attempt to be clever on its own.
+   */
+  async readPlate(crop: Buffer): Promise<PlateReadResult> {
+    if (!this.apiUrl) {
+      return { ok: false, plate: null, error: 'Vision API is not configured.' };
+    }
+
+    const result = await this.complete(PLATE_PROMPT, [crop]);
+
+    if (!result.ok) {
+      return { ok: false, plate: null, error: result.error };
+    }
+
+    const plate = parsePlate(result.json.plate);
+    const rejected =
+      plate === null && typeof result.json.plate === 'string' && result.json.plate.trim()
+        ? result.json.plate.trim().slice(0, 40)
+        : undefined;
+
+    return {
+      ok: true,
+      plate,
+      rejected,
+      confidence: Number(result.json.confidence ?? 0),
+      note: typeof result.json.note === 'string' ? result.json.note.slice(0, 200) : undefined,
+    };
+  }
+
+  /**
+   * One chat-completions round trip: prompt plus images in, parsed JSON out.
+   *
+   * Shared by both prompts so that the timeout, the auth header, the HTTP error text and
+   * the fenced-JSON unwrapping have exactly one implementation. The plate stage makes
+   * several of these calls per report, and a second copy of this logic would be a second
+   * place for a stalled request to escape the abort controller.
+   */
+  private async complete(
+    prompt: string,
+    images: Buffer[],
+  ): Promise<{ ok: true; json: Record<string, unknown> } | { ok: false; error: string }> {
     const payload: ChatCompletionsPayload = {
       model: this.model,
       messages: [
         {
           role: 'user',
           content: [
-            { type: 'text', text: PROMPT },
-            ...frames.map((frame): ChatContentPart => ({
+            { type: 'text', text: prompt },
+            ...images.map((image): ChatContentPart => ({
               type: 'image_url',
-              image_url: { url: `data:image/jpeg;base64,${frame.toString('base64')}` },
+              image_url: { url: `data:image/jpeg;base64,${image.toString('base64')}` },
             })),
           ],
         },
@@ -228,7 +361,10 @@ export class VisionService {
 
       if (!response.ok) {
         const body = await response.text();
-        throw new Error(`Vision API returned ${response.status}: ${body.slice(0, 500)}`);
+        return {
+          ok: false,
+          error: `Vision API returned ${response.status}: ${body.slice(0, 500)}`,
+        };
       }
 
       const data = await response.json() as any;
@@ -238,56 +374,19 @@ export class VisionService {
       if (!parsed) {
         return {
           ok: false,
-          human: false,
-          ridingVehicle: false,
-          helmet: false,
-          violation: false,
-          plate: null,
-          confidence: 0,
-          analysis: `Vision API response was not valid JSON: ${content.slice(0, 300)}`,
-          debug,
+          error: `Vision API response was not valid JSON: ${content.slice(0, 300)}`,
         };
       }
 
-      // Left undefined unless the model returned a finite, non-negative number. A model
-      // that omits the field or answers "a few" must not be read as a count of zero.
-      const rawCount = Number(parsed.personCount);
-      const personCount =
-        Number.isFinite(rawCount) && rawCount >= 0 ? Math.round(rawCount) : undefined;
-
-      const plate = parsePlate(parsed.plate);
-      const plateRejected =
-        plate === null && typeof parsed.plate === 'string' && parsed.plate.trim()
-          ? parsed.plate.trim().slice(0, 40)
-          : undefined;
-
-      return {
-        ok: true,
-        human: Boolean(parsed.human ?? false),
-        ridingVehicle: Boolean(parsed.ridingVehicle ?? false),
-        helmet: Boolean(parsed.helmet ?? false),
-        violation: Boolean(parsed.violation ?? false),
-        personCount,
-        plate,
-        confidence: Number(parsed.confidence ?? 0),
-        analysis: String(parsed.analysis ?? 'Vision API returned a JSON answer.'),
-        debug: plateRejected ? { ...debug, plateRejected } : debug,
-      };
+      return { ok: true, json: parsed };
     } catch (error) {
       const timedOut = error instanceof Error && error.name === 'AbortError';
       return {
         ok: false,
-        human: false,
-        ridingVehicle: false,
-        helmet: false,
-        violation: false,
-        plate: null,
-        confidence: 0,
-        analysis: timedOut
+        error: timedOut
           ? `Vision model did not answer within ${Math.round(this.timeoutMs / 1000)}s. `
             + 'A local model may need a smaller model, fewer frames, or a longer VISION_TIMEOUT_MS.'
           : `Vision API call failed: ${error instanceof Error ? error.message : 'unknown error'}`,
-        debug,
       };
     } finally {
       clearTimeout(timer);

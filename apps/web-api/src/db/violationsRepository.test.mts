@@ -1,0 +1,168 @@
+// Checks the DB layer's pure logic — ids, input validation, summaries, plate consensus.
+// Needs no database. Run with `pnpm --filter web-api test:db`.
+//
+// Deliberately does NOT import ../env.js, so a DATABASE_URL in the repo-root .env cannot
+// turn this into a run against a real database.
+import { monotonicFactory } from 'ulid';
+import {
+  asCoordinate,
+  asNumber,
+  asText,
+  asTimestamp,
+  buildSummary,
+  recordViolation,
+} from './violationsRepository.js';
+import { consensus } from '../services/plateReaderService.js';
+import { databaseConfigured } from './pool.js';
+import type { ContentAnalysis } from '../services/analysisService.js';
+
+let pass = 0;
+let fail = 0;
+
+function check(name: string, got: unknown, want: unknown): void {
+  const g = JSON.stringify(got);
+  const w = JSON.stringify(want);
+  if (g === w) {
+    pass += 1;
+    console.log(`  PASS  ${name}`);
+  } else {
+    fail += 1;
+    console.log(`  FAIL  ${name}\n          got:  ${g}\n          want: ${w}`);
+  }
+}
+
+function truthy(name: string, got: boolean): void {
+  if (got) { pass += 1; console.log(`  PASS  ${name}`); }
+  else { fail += 1; console.log(`  FAIL  ${name}`); }
+}
+
+// ---------------------------------------------------------------- ULID
+console.log('\nULID');
+const next = monotonicFactory();
+const ids = Array.from({ length: 2000 }, () => next());
+
+check('length is 26', new Set(ids.map((id) => id.length)).size === 1 && ids[0].length === 26, true);
+truthy('all unique', new Set(ids).size === ids.length);
+// The property the dashboard's ordering depends on: lexicographic sort == insertion order,
+// even for the thousands generated inside a single millisecond.
+truthy(
+  'sorts lexicographically in insertion order',
+  ids.every((id, i) => i === 0 || id > ids[i - 1]),
+);
+truthy('Crockford alphabet only', ids.every((id) => /^[0-9A-HJKMNP-TV-Z]{26}$/.test(id)));
+
+// ---------------------------------------------------------------- validators
+console.log('\nValidators (untrusted client meta)');
+check('asNumber accepts number', asNumber(12.5), 12.5);
+check('asNumber accepts numeric string', asNumber('42'), 42);
+check('asNumber rejects NaN', asNumber(NaN), null);
+check('asNumber rejects Infinity', asNumber(Infinity), null);
+check('asNumber rejects empty string', asNumber(''), null);
+check('asNumber rejects word', asNumber('abc'), null);
+check('asNumber rejects object', asNumber({}), null);
+check('asNumber rejects null', asNumber(null), null);
+
+check('asCoordinate lat in range', asCoordinate(28.6139, 90), 28.6139);
+check('asCoordinate lat out of range', asCoordinate(91, 90), null);
+check('asCoordinate lng in range', asCoordinate(-177.5, 180), -177.5);
+check('asCoordinate lng out of range', asCoordinate(181, 180), null);
+check('asCoordinate rejects junk', asCoordinate('north', 90), null);
+
+check('asText trims', asText('  MH12AB1234  '), 'MH12AB1234');
+check('asText rejects blank', asText('   '), null);
+check('asText rejects non-string', asText(99), null);
+truthy('asText caps length at 200', (asText('x'.repeat(5000)) ?? '').length === 200);
+
+const now = new Date();
+check('asTimestamp accepts ISO now', asTimestamp(now.toISOString())?.getTime(), now.getTime());
+check('asTimestamp rejects garbage', asTimestamp('not-a-date'), null);
+check('asTimestamp rejects non-string', asTimestamp(1700000000), null);
+// A device clock years out would otherwise park rows at the ends of every date-sorted view.
+check('asTimestamp rejects far future', asTimestamp('2099-01-01T00:00:00Z'), null);
+check('asTimestamp rejects far past', asTimestamp('1970-01-01T00:00:00Z'), null);
+
+// ---------------------------------------------------------------- summary
+console.log('\nbuildSummary');
+const base: ContentAnalysis = {
+  human: true, ridingVehicle: true, helmet: false, violation: false, helmetChecked: true,
+  personCount: 1, maxRiders: 2, overloaded: false, plate: null, plateDiscarded: false,
+  plateSource: 'none', violationReasons: [], confidence: 0.9, analysis: '',
+  riderFrameIndexes: [], visionFrameIndexes: [], plateFrameIndex: null, debug: {},
+};
+
+check('no rider', buildSummary({ ...base, ridingVehicle: false }),
+  'No rider on a vehicle found in this clip.');
+check('unchecked', buildSummary({ ...base, helmetChecked: false }),
+  'Unidentified vehicle: rider found, but the helmet check did not complete — not assessed.');
+check('clean with plate', buildSummary({ ...base, plate: 'UNV 802' }),
+  'Vehicle UNV 802: no violation found.');
+check('no helmet', buildSummary({
+  ...base, plate: 'UNV 802', violation: true, violationReasons: ['no-helmet'],
+}), 'Vehicle UNV 802: riding without a helmet.');
+check('overloaded', buildSummary({
+  ...base, violation: true, violationReasons: ['overloaded'], personCount: 3, overloaded: true,
+}), 'Unidentified vehicle: 3 people on one two-wheeler (limit 2).');
+check('both rules', buildSummary({
+  ...base, plate: 'MH12AB1234', violation: true,
+  violationReasons: ['no-helmet', 'overloaded'], personCount: 3, overloaded: true,
+}), 'Vehicle MH12AB1234: riding without a helmet and 3 people on one two-wheeler (limit 2).');
+// Overloaded without a count must not render "null people".
+check('overloaded, count unknown', buildSummary({
+  ...base, violation: true, violationReasons: ['overloaded'], personCount: null,
+}), 'Unidentified vehicle: more riders than the limit allows.');
+
+// ---------------------------------------------------------------- consensus readIndex
+console.log('\nconsensus readIndex (frame attribution)');
+const read = (plate: string | null, confidence = 0.9, ok = true) =>
+  ({ ok, plate, confidence } as never);
+
+check('two agree -> index of higher confidence',
+  consensus([read('AB 123', 0.7), read('AB 123', 0.95)]),
+  { plate: 'AB 123', agreement: 2, readIndex: 1 });
+check('separator variants are the same plate',
+  consensus([read('AB123', 0.6), read('AB 123', 0.99)]),
+  { plate: 'AB 123', agreement: 2, readIndex: 1 });
+check('single read is accepted when it is all there is',
+  consensus([read('AB 123', 0.8)]),
+  { plate: 'AB 123', agreement: 1, readIndex: 0 });
+// The guard that matters: one character apart is two different vehicles.
+check('disagreement refused, no index',
+  consensus([read('AB 123', 0.9), read('AB 124', 0.9), read('AB 125', 0.9)]),
+  { plate: null, agreement: 1, readIndex: null });
+check('no valid reads',
+  consensus([read(null, 0, false), read(null, 0, false)]),
+  { plate: null, agreement: 0, readIndex: null });
+check('nulls do not count against the frame that read it',
+  consensus([read(null, 0, false), read('AB 123', 0.8)]),
+  { plate: 'AB 123', agreement: 1, readIndex: 1 });
+// Identical confidence on identical plates: reduce keeps the first, so index 0.
+check('tie on confidence resolves to the first',
+  consensus([read('AB 123', 0.9), read('AB 123', 0.9)]),
+  { plate: 'AB 123', agreement: 2, readIndex: 0 });
+
+// ---------------------------------------------------------------- safety
+// The property the whole storage design rests on: a missing database, or a garbage payload
+// from a client, must produce null rather than an exception — because by the time these run
+// the caller is holding an analysis that cost real money and cannot be recomputed.
+//
+// Skipped when a DATABASE_URL is present in the environment, since these calls would then
+// write rows into a real database instead of short-circuiting.
+console.log('\nSafety: storage failures never throw');
+if (databaseConfigured()) {
+  console.log('  SKIP  DATABASE_URL is set; not writing to a real database');
+} else {
+  check('databaseConfigured() is false without DATABASE_URL', databaseConfigured(), false);
+  const stored = await recordViolation({ analysis: base, clientMeta: {}, frameCount: 8 });
+  check('recordViolation returns null rather than throwing', stored, null);
+  const hostile = await recordViolation({
+    analysis: base,
+    clientMeta: {
+      latitude: 'DROP TABLE violations', longitude: {}, capturedAt: [], capturedBy: 42,
+    },
+    frameCount: 8,
+  });
+  check('hostile clientMeta returns null rather than throwing', hostile, null);
+}
+
+console.log(`\n${pass} passed, ${fail} failed\n`);
+process.exit(fail === 0 ? 0 : 1);

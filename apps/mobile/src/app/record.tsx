@@ -1,13 +1,49 @@
-import { CameraView, useCameraPermissions } from 'expo-camera';
+import { CameraView, useCameraPermissions, type LensInfo } from 'expo-camera';
 import { useRouter } from 'expo-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { GestureDetector, usePinchGesture } from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { MAX_CLIP_MS, MIN_CLIP_MS } from '../config';
+import {
+  AUTO_ZOOM_DIGITAL,
+  AUTO_ZOOM_WITH_TELEPHOTO,
+  MAX_CLIP_MS,
+  MIN_CLIP_MS,
+} from '../config';
 import { colors, radius, spacing } from '../theme';
 
 const TICK_MS = 100;
+
+/**
+ * The iOS `deviceType` for the telephoto lens.
+ *
+ * Switching to it is the one form of "zoom" here that actually resolves more detail
+ * instead of enlarging a crop, which is exactly what a number plate needs. There is no
+ * Android equivalent — `selectedLens` and `getAvailableLensesAsync` are both iOS-only — so
+ * Android falls back to digital zoom.
+ */
+const TELEPHOTO_DEVICE_TYPE = 'AVCaptureDeviceTypeBuiltInTelephotoCamera';
+
+/**
+ * How long to wait for the preview to come back after switching lenses before giving up
+ * and recording anyway.
+ *
+ * A bound, not a delay: the wait ends as soon as `onCameraReady` fires again. Starting
+ * `recordAsync` while the capture session is still reconfiguring is the failure this
+ * avoids, and never starting at all because the callback did not re-fire would be worse
+ * than a slightly early start.
+ */
+const LENS_SETTLE_TIMEOUT_MS = 1200;
+
+/**
+ * Pause between setting the zoom and starting the recording.
+ *
+ * `zoom` is a React prop, so it reaches the native view a render later. The expo-camera
+ * docs say nothing about whether changing it mid-recording takes effect, so the zoom is
+ * applied *before* `recordAsync` rather than during — which only works if the prop has
+ * actually landed first.
+ */
+const ZOOM_SETTLE_MS = 250;
 
 /**
  * How much of the zoom range a full doubling pinch covers.
@@ -43,8 +79,24 @@ export default function RecordScreen() {
   // recordAsync must be fired exactly once per mount: the preview becoming ready can
   // notify more than once, and a second call while recording throws.
   const hasStartedRef = useRef(false);
+  // Separate one-shot guard for the zoom/lens setup. It cannot share hasStartedRef,
+  // because selecting a lens makes the preview reconfigure and fire onCameraReady a
+  // second time — which must not restart the setup it was triggered by.
+  const hasPreparedRef = useRef(false);
+  // Resolvers waiting for the *next* onCameraReady, used to tell when a lens switch has
+  // finished reconfiguring the capture session.
+  const readyWaitersRef = useRef<(() => void)[]>([]);
 
   const [isReady, setIsReady] = useState(false);
+  // iOS-only. Left undefined on Android and on iPhones with no telephoto lens, which makes
+  // expo-camera keep the default camera for the current position.
+  const [selectedLens, setSelectedLens] = useState<string | undefined>(undefined);
+  // Mirrored in a ref so startRecording's closure can read it — it is created before the
+  // lens is chosen, so the state value it captured would always be undefined.
+  const lensRef = useRef<string | undefined>(undefined);
+  // What auto-zoom actually did, shown on screen. The lens name when one was selected,
+  // otherwise the digital fallback — so a misframed clip can be explained afterwards.
+  const [autoZoomNote, setAutoZoomNote] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -119,6 +171,10 @@ export default function RecordScreen() {
           videoUri: result.uri,
           durationMs: String(durationMs),
           zoom: String(zoomRef.current),
+          // Read from the ref for the same reason as zoom: this closure was built when
+          // recording started. Empty string rather than undefined, because router params
+          // are strings and an absent key would read as "no lens info" on the other side.
+          lens: lensRef.current ?? '',
         },
       });
     } catch (recordError) {
@@ -134,13 +190,85 @@ export default function RecordScreen() {
     }
   }, [permission, requestPermission]);
 
+  /**
+   * Marks the preview live and releases anything waiting on a reconfiguration.
+   *
+   * Fires more than once per mount: selecting a lens tears the capture session down and
+   * builds it again, and this is the only signal expo-camera gives that it came back.
+   */
+  const handleCameraReady = useCallback(() => {
+    setIsReady(true);
+    const waiters = readyWaitersRef.current;
+    readyWaitersRef.current = [];
+    waiters.forEach((resolve) => resolve());
+  }, []);
+
+  /** Resolves on the next `onCameraReady`, or after `timeoutMs`, whichever comes first. */
+  const waitForCameraReady = useCallback((timeoutMs: number) => {
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, timeoutMs);
+      readyWaitersRef.current.push(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }, []);
+
+  /**
+   * Frame tightly, then record — in that order.
+   *
+   * The order is the whole point. This screen used to call `recordAsync` the instant the
+   * preview was live, which meant the zoom could only ever be changed *during* a
+   * recording, and expo-camera documents nothing about whether that takes effect. Doing
+   * the framing first and accepting a short pre-roll sidesteps the question entirely.
+   *
+   * Optical is preferred over digital wherever the hardware offers it: the telephoto lens
+   * resolves detail that a digital crop can only enlarge, and a plate is precisely the
+   * fine detail that distinction decides.
+   */
+  const prepareAndStart = useCallback(async () => {
+    if (hasPreparedRef.current) return;
+    hasPreparedRef.current = true;
+
+    let digitalZoom = AUTO_ZOOM_DIGITAL;
+    let note = `Auto-zoom ${Math.round(AUTO_ZOOM_DIGITAL * 100)}%`;
+
+    // Both the lens query and the selectedLens prop are iOS-only; on Android this block
+    // is skipped and the digital fallback above stands.
+    if (Platform.OS === 'ios') {
+      try {
+        const lenses: LensInfo[] = (await cameraRef.current?.getAvailableLensesAsync()) ?? [];
+        const telephoto = lenses.find((lens) => lens.deviceType === TELEPHOTO_DEVICE_TYPE);
+
+        if (telephoto) {
+          setSelectedLens(telephoto.deviceType);
+          lensRef.current = telephoto.deviceType;
+          digitalZoom = AUTO_ZOOM_WITH_TELEPHOTO;
+          note = telephoto.localizedName;
+          await waitForCameraReady(LENS_SETTLE_TIMEOUT_MS);
+        }
+      } catch {
+        // A device that cannot list its lenses still records perfectly well on the default
+        // one. Falling through to digital zoom is the right outcome, not an error worth
+        // showing at the roadside.
+      }
+    }
+
+    applyZoom(digitalZoom);
+    setAutoZoomNote(note);
+
+    await new Promise((resolve) => setTimeout(resolve, ZOOM_SETTLE_MS));
+
+    void startRecording();
+  }, [applyZoom, startRecording, waitForCameraReady]);
+
   // Begin as soon as the preview is live — the user already committed by tapping
   // "Report Violation", so a second tap to start would only lose footage.
   useEffect(() => {
     if (isReady && permission?.granted) {
-      void startRecording();
+      void prepareAndStart();
     }
-  }, [isReady, permission?.granted, startRecording]);
+  }, [isReady, permission?.granted, prepareAndStart]);
 
   useEffect(() => {
     if (!isRecording) return;
@@ -158,10 +286,13 @@ export default function RecordScreen() {
   // retry has to clear the one-shot guard and re-arm locally instead.
   const retry = useCallback(() => {
     hasStartedRef.current = false;
+    // Cleared as well, so a retry re-runs the lens and zoom setup rather than recording
+    // at whatever framing the failed attempt left behind.
+    hasPreparedRef.current = false;
     setElapsedMs(0);
     setError(null);
-    void startRecording();
-  }, [startRecording]);
+    void prepareAndStart();
+  }, [prepareAndStart]);
 
   if (!permission) {
     return (
@@ -224,18 +355,34 @@ export default function RecordScreen() {
           videoQuality="720p"
           // 0..1, a fraction of this device's maximum zoom — not a magnification factor.
           zoom={zoom}
+          // iOS-only, and undefined until the telephoto lens is found and chosen. An
+          // unrecognised or absent value makes expo-camera fall back to the default
+          // camera for this position, so there is no bad state to guard against.
+          selectedLens={selectedLens}
           // Audio is never analysed, so recording silently avoids asking for the microphone.
           mute
-          onCameraReady={() => setIsReady(true)}
+          onCameraReady={handleCameraReady}
         />
 
         <View style={[styles.topBar, { paddingTop: insets.top + spacing.sm }]}>
           <View style={styles.recordingPill}>
             <View style={[styles.recDot, !isRecording && styles.recDotIdle]} />
             <Text style={styles.recordingText}>
-              {isRecording ? `REC  ${remainingSeconds}s left` : 'Starting camera…'}
+              {isRecording ? `REC  ${remainingSeconds}s left` : 'Framing…'}
             </Text>
           </View>
+
+          {/*
+            Says which of the two mechanisms actually fired — the lens's own name when the
+            telephoto was selected, the digital percentage otherwise. Worth the pixels
+            because the two look identical through the viewfinder but behave differently:
+            only one of them is resolving real detail.
+          */}
+          {autoZoomNote && (
+            <View style={styles.lensPill}>
+              <Text style={styles.lensText}>{autoZoomNote}</Text>
+            </View>
+          )}
         </View>
 
         {/*
@@ -372,6 +519,14 @@ const styles = StyleSheet.create({
   recDot: { width: 10, height: 10, borderRadius: 5, backgroundColor: colors.danger },
   recDotIdle: { backgroundColor: colors.textMuted },
   recordingText: { color: colors.text, fontWeight: '700', fontSize: 13, letterSpacing: 0.5 },
+  lensPill: {
+    marginTop: spacing.xs,
+    backgroundColor: 'rgba(11,17,32,0.6)',
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+    borderRadius: radius.pill,
+  },
+  lensText: { color: colors.textMuted, fontSize: 11, letterSpacing: 0.4 },
 
   // Right edge, vertically centred: reachable with a thumb while the phone is held, and
   // clear of both the REC pill above and the Stop button below.
