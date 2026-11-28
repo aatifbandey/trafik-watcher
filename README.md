@@ -433,14 +433,21 @@ exhausts a small Postgres plan is pool size times instance count. The migration 
 direct one because it is a single long transaction doing DDL, which is what an unpooled
 session is for.
 
-Telling them apart: on **Neon** the pooled hostname contains `-pooler`. On **Supabase**
-the pooled string is the *Transaction pooler* on port `6543`, and the direct is port
-`5432`.
+Telling them apart: on **Neon** the pooled hostname contains `-pooler`, and the direct
+string is the identical string with those eight characters deleted. On **Supabase** the
+pooled string is the *Transaction pooler* on port `6543`, and the direct is port `5432`.
 
-```bash
-# migrate with the direct string, once, without putting it in .env
-DATABASE_URL='postgresql://...direct.../db' pnpm --filter web-api db:migrate
+Put both in `.env` and the right one gets used automatically — `db:migrate` reads
+`DIRECT_DATABASE_URL` and the API reads `DATABASE_URL`:
+
 ```
+DATABASE_URL=postgresql://…@ep-example-12345678-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require
+DIRECT_DATABASE_URL=postgresql://…@ep-example-12345678.ap-southeast-1.aws.neon.tech/neondb?sslmode=require
+```
+
+`DIRECT_DATABASE_URL` is optional and only ever used locally; Cloud Run never migrates, so
+it does not need it. Without it, `db:migrate` falls back to `DATABASE_URL` and warns if
+that one looks pooled.
 
 ### If you use Supabase
 

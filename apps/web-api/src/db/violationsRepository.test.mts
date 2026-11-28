@@ -13,7 +13,7 @@ import {
   recordViolation,
 } from './violationsRepository.js';
 import { consensus } from '../services/plateReaderService.js';
-import { databaseConfigured } from './pool.js';
+import { databaseConfigured, sslOption } from './pool.js';
 import type { ContentAnalysis } from '../services/analysisService.js';
 
 let pass = 0;
@@ -163,6 +163,26 @@ if (databaseConfigured()) {
   });
   check('hostile clientMeta returns null rather than throwing', hostile, null);
 }
+
+// The connection string must govern TLS, not this code. Passing an `ssl` object would
+// silently override whatever sslmode the URL asked for — which is how a connection carrying
+// licence plates and locations ends up encrypted but unauthenticated.
+console.log('\nTLS: the connection string decides');
+check('sslmode=require is left alone',
+  sslOption('postgresql://u:p@ep-x-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require'),
+  undefined);
+check('sslmode=verify-full is left alone',
+  sslOption('postgresql://u:p@host/db?sslmode=verify-full'), undefined);
+check('an explicit opt-out is respected, not overridden',
+  sslOption('postgresql://u:p@host/db?sslmode=no-verify'), undefined);
+check('localhost needs no TLS', sslOption('postgresql://u:p@localhost:5432/db'), undefined);
+check('127.0.0.1 needs no TLS', sslOption('postgresql://u:p@127.0.0.1:5432/db'), undefined);
+// The case that matters: a remote host with nothing said about TLS gets verified TLS,
+// rather than none or unverified.
+check('a remote host with no sslmode gets verified TLS',
+  sslOption('postgresql://u:p@host.aws.neon.tech/db'), true);
+check('…even with unrelated query params',
+  sslOption('postgresql://u:p@host.aws.neon.tech/db?application_name=x'), true);
 
 console.log(`\n${pass} passed, ${fail} failed\n`);
 process.exit(fail === 0 ? 0 : 1);

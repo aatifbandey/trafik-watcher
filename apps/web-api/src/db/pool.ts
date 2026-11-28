@@ -44,6 +44,29 @@ const CONNECT_TIMEOUT_MS = Number(process.env.DATABASE_CONNECT_TIMEOUT_MS) || 10
  */
 const IDLE_TIMEOUT_MS = Number(process.env.DATABASE_IDLE_TIMEOUT_MS) || 10_000;
 
+/**
+ * What to pass pg as its `ssl` option, which is mostly "nothing".
+ *
+ * Letting the connection string govern is the point. Every hosted provider's string already
+ * carries an `sslmode`, and pg honours it — so overriding `ssl` here would silently win over
+ * whatever the URL asked for. An earlier version of this file passed
+ * `{ rejectUnauthorized: false }` for every non-local host, on the assumption that hosted
+ * providers use certificates outside Node's CA bundle. That is wrong for Neon, whose
+ * certificates are publicly trusted, and it meant the database connection was encrypted but
+ * not authenticated — no protection against an active interceptor, on a connection carrying
+ * licence plates and locations.
+ *
+ * So: if the string says anything about TLS, respect it. If it says nothing and the host is
+ * not local, require verified TLS rather than leaving it to chance. A provider that really
+ * does present a private CA needs `sslmode=no-verify` in its URL, which is at least written
+ * down where someone can see it.
+ */
+export function sslOption(connectionString: string): pg.PoolConfig['ssl'] {
+  if (/[?&]sslmode=/.test(connectionString)) return undefined;
+  if (/@(localhost|127\.0\.0\.1|\[::1\])[:/]/.test(connectionString)) return undefined;
+  return true;
+}
+
 let pool: pg.Pool | null = null;
 let initialised = false;
 
@@ -75,15 +98,7 @@ export function getPool(): pg.Pool | null {
     max: MAX_CLIENTS,
     connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
     idleTimeoutMillis: IDLE_TIMEOUT_MS,
-    // Hosted Postgres (Neon, Supabase, Cloud SQL over IP) requires TLS, and pg does not
-    // infer it from `sslmode=require` in the URL on every version. `rejectUnauthorized` is
-    // false because these providers front connections with certificates that are not in
-    // Node's bundled CA set; the connection is still encrypted, but it is not protected
-    // against an active man-in-the-middle. Acceptable for this data over a provider's own
-    // network; if that changes, pin the provider's CA here with `ca:` instead.
-    ssl: /\blocalhost\b|\b127\.0\.0\.1\b/.test(CONNECTION_STRING)
-      ? undefined
-      : { rejectUnauthorized: false },
+    ssl: sslOption(CONNECTION_STRING),
   });
 
   // Without this, a socket error on an *idle* pooled client is an unhandled 'error' event,
