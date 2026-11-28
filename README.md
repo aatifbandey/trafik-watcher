@@ -414,19 +414,35 @@ string contains a password, so on Cloud Run it belongs in Secret Manager alongsi
 
 | | |
 | --- | --- |
-| **Neon** | Free tier, auto-suspends and **auto-resumes on connect**. Use its *pooled* endpoint. |
+| **Neon** | Free tier, auto-suspends and **auto-resumes on connect**. Recommended. |
 | **Supabase** | Also fine, but a free project is **paused after ~7 days of low activity** and needs a manual unpause from the dashboard. See below. |
 | **Cloud SQL** | Works, but bills for an always-on instance, which cancels out Cloud Run scaling to zero. |
 
-Either pooled option suits Cloud Run, where every container instance opens its own pool
-and instances come and go constantly.
+### Two connection strings, not one
+
+Every one of these hosts gives out a pooled and a direct string, and they are not
+interchangeable:
+
+| Use the **pooled** string for | Use the **direct** string for |
+| --- | --- |
+| `DATABASE_URL` — the running API | `db:migrate` |
+
+The API wants the pooled one because Cloud Run opens and drops connections constantly:
+each container instance brings its own pool, instances come and go, and the figure that
+exhausts a small Postgres plan is pool size times instance count. The migration wants the
+direct one because it is a single long transaction doing DDL, which is what an unpooled
+session is for.
+
+Telling them apart: on **Neon** the pooled hostname contains `-pooler`. On **Supabase**
+the pooled string is the *Transaction pooler* on port `6543`, and the direct is port
+`5432`.
+
+```bash
+# migrate with the direct string, once, without putting it in .env
+DATABASE_URL='postgresql://...direct.../db' pnpm --filter web-api db:migrate
+```
 
 ### If you use Supabase
-
-**Use two different connection strings.** Take the **Transaction pooler** string (port
-`6543`) for `DATABASE_URL` — that is the mode built for many short-lived connections, which
-is exactly what Cloud Run produces. But run `db:migrate` against the **direct or session**
-string (port `5432`), because DDL in a transaction is what the session mode is for.
 
 The transaction pooler does not support *named* prepared statements. That is fine here:
 `pool.query(sql, params)` sends unnamed ones, so nothing needs disabling — but do not add a
