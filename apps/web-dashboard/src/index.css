@@ -1,0 +1,212 @@
+/*
+ * One set of variables, two themes via prefers-color-scheme. An ops page gets looked at in
+ * a bright car and at a desk at night, so neither theme is the "real" one.
+ */
+:root {
+  --bg: #f7f7f8;
+  --surface: #ffffff;
+  --surface-2: #f0f0f2;
+  --border: #d9d9de;
+  --text: #16161a;
+  --text-muted: #6b6b76;
+  --accent: #2a5bd7;
+  --accent-text: #ffffff;
+  --violation: #b4231f;
+  --violation-bg: #fdecea;
+  --clear: #1c6b3c;
+  --clear-bg: #e8f5ec;
+  --unchecked: #8a6100;
+  --unchecked-bg: #fdf3e0;
+  --radius: 10px;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #121216;
+    --surface: #1b1b21;
+    --surface-2: #23232b;
+    --border: #32323c;
+    --text: #ececf1;
+    --text-muted: #9a9aa8;
+    --accent: #7aa2f7;
+    --accent-text: #10101a;
+    --violation: #ff8780;
+    --violation-bg: #3a1d1c;
+    --clear: #7fd6a0;
+    --clear-bg: #16301f;
+    --unchecked: #e8c06a;
+    --unchecked-bg: #332814;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1 { font-size: 1.15rem; margin: 0; letter-spacing: -0.01em; }
+h4 { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.06em;
+     color: var(--text-muted); margin: 1.25rem 0 0.4rem; }
+code { font-family: var(--mono); font-size: 0.85em; }
+
+.muted { color: var(--text-muted); }
+.small { font-size: 0.8rem; }
+.pad { padding: 1.5rem; }
+.error { color: var(--violation); margin: 0.5rem 0 0; }
+
+button { font: inherit; cursor: pointer; border-radius: 8px; border: 1px solid transparent; }
+button:disabled { opacity: 0.55; cursor: progress; }
+
+button.primary { background: var(--accent); color: var(--accent-text); padding: 0.45rem 0.9rem; font-weight: 550; }
+button.ghost { background: transparent; color: var(--text); border-color: var(--border); padding: 0.45rem 0.8rem; }
+button.ghost:hover:not(:disabled) { background: var(--surface-2); }
+
+/* ---------------------------------------------------------------- key gate */
+
+.gate { min-height: 100vh; display: grid; place-items: center; padding: 1.5rem; }
+
+.gate-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1.75rem;
+  width: min(26rem, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.gate-card p { margin: 0; }
+
+.gate-card input {
+  font: inherit;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+}
+.gate-card input[aria-invalid="true"] { border-color: var(--violation); }
+.gate-card button { background: var(--accent); color: var(--accent-text); padding: 0.55rem; font-weight: 550; }
+
+/* ---------------------------------------------------------------- shell */
+
+.app { max-width: 68rem; margin: 0 auto; padding: 1.25rem 1rem 4rem; }
+
+.topbar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 1rem; flex-wrap: wrap; margin-bottom: 1.25rem;
+}
+.brand { display: flex; flex-direction: column; gap: 0.15rem; }
+.actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+
+.newbar {
+  width: 100%; text-align: left; margin-bottom: 1rem;
+  background: var(--accent); color: var(--accent-text);
+  padding: 0.6rem 0.85rem; font-weight: 500;
+}
+
+/* ---------------------------------------------------------------- stats */
+
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+         gap: 0.75rem; margin-bottom: 1.25rem; }
+
+.stat {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 0.85rem 1rem;
+  display: flex; flex-direction: column; gap: 0.1rem;
+}
+.stat-label { font-size: 0.8rem; color: var(--text-muted); }
+.stat-value { font-size: 1.85rem; font-weight: 600; font-variant-numeric: tabular-nums;
+              letter-spacing: -0.02em; }
+.stat-violation .stat-value { color: var(--violation); }
+
+/* ---------------------------------------------------------------- toolbar */
+
+.toolbar { display: flex; align-items: center; justify-content: space-between;
+           gap: 1rem; flex-wrap: wrap; margin-bottom: 0.65rem; }
+.toggle { display: flex; align-items: center; gap: 0.45rem; font-size: 0.875rem; cursor: pointer; }
+
+.error-panel {
+  background: var(--violation-bg); color: var(--violation);
+  border: 1px solid currentColor; border-radius: var(--radius);
+  padding: 0.75rem 0.9rem; margin-bottom: 1rem;
+}
+
+.empty { background: var(--surface); border: 1px dashed var(--border);
+         border-radius: var(--radius); padding: 2rem 1.25rem; text-align: center; }
+.empty p { margin: 0.25rem 0; }
+
+/* ---------------------------------------------------------------- rows */
+
+.rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.5rem; }
+
+.row { background: var(--surface); border: 1px solid var(--border);
+       border-radius: var(--radius); overflow: hidden; }
+/* A left edge carrying the verdict, so the list scans without reading every badge. */
+.row-violation { border-left: 3px solid var(--violation); }
+.row-clear { border-left: 3px solid var(--clear); }
+.row-unchecked { border-left: 3px solid var(--unchecked); }
+
+.row-head {
+  width: 100%; background: transparent; border: 0; border-radius: 0;
+  display: grid; grid-template-columns: 11rem minmax(7rem, 14rem) auto 1fr 1.5rem;
+  align-items: center; gap: 0.85rem; padding: 0.7rem 0.9rem; text-align: left; color: inherit;
+}
+.row-head:hover { background: var(--surface-2); }
+.row-when { display: flex; flex-direction: column; }
+.row-riders { justify-self: end; }
+.chevron { color: var(--text-muted); justify-self: end; }
+
+.plate { font-family: var(--mono); font-size: 1rem; font-weight: 600; letter-spacing: 0.04em; }
+.plate-unknown, .plate-refused { font-family: inherit; font-size: 0.875rem;
+                                 font-weight: 400; letter-spacing: 0; color: var(--text-muted); }
+/* "Reading discarded" is a different outcome from "not readable" and is marked as such. */
+.plate-refused { color: var(--unchecked); }
+
+.badge { font-size: 0.78rem; font-weight: 550; padding: 0.18rem 0.5rem;
+         border-radius: 999px; white-space: nowrap; }
+.badge-violation { background: var(--violation-bg); color: var(--violation); }
+.badge-clear { background: var(--clear-bg); color: var(--clear); }
+.badge-unchecked { background: var(--unchecked-bg); color: var(--unchecked); }
+
+/* ---------------------------------------------------------------- detail */
+
+.detail { border-top: 1px solid var(--border); padding: 0.9rem; background: var(--surface-2); }
+.summary { margin: 0 0 0.75rem; font-weight: 500; }
+.notes { margin: 0; white-space: pre-wrap; }
+
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+         gap: 0.6rem 1.25rem; margin: 0; }
+.fact { display: flex; flex-direction: column; gap: 0.1rem; min-width: 0; }
+.fact dt { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em;
+           color: var(--text-muted); }
+.fact dd { margin: 0; overflow-wrap: anywhere; display: flex; flex-direction: column; gap: 0.1rem; }
+.note { line-height: 1.35; }
+
+.debug {
+  margin: 0; padding: 0.75rem; max-height: 22rem; overflow: auto;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+  font-family: var(--mono); font-size: 0.78rem; line-height: 1.45;
+}
+
+.more { width: 100%; margin-top: 0.75rem; padding: 0.6rem;
+        background: transparent; border: 1px solid var(--border); color: var(--text); }
+.more:hover:not(:disabled) { background: var(--surface-2); }
+
+.foot { margin-top: 2rem; text-align: center; }
+
+@media (max-width: 46rem) {
+  /* The grid collapses rather than squeezing five columns into a phone width. */
+  .row-head { grid-template-columns: 1fr auto; gap: 0.4rem 0.75rem; }
+  .row-when { grid-column: 1 / -1; }
+  .row-riders { justify-self: start; grid-column: 1 / -1; }
+  .chevron { position: absolute; right: 0.9rem; }
+  .row { position: relative; }
+}

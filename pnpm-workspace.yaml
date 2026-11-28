@@ -5,6 +5,7 @@
 # (pnpm 10+ reads nodeLinker from pnpm-workspace.yaml, not .npmrc, where it is ignored.)
 packages:
   - 'apps/web-api'
+  - 'apps/web-dashboard'
 allowBuilds:
   esbuild: true
   ffmpeg-static: true

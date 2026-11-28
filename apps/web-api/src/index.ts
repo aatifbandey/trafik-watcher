@@ -4,11 +4,13 @@
 import './env.js';
 
 import { randomUUID, timingSafeEqual } from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import { existsSync, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Hono, type Context } from 'hono';
 import { serve } from '@hono/node-server';
+import { serveStatic } from '@hono/node-server/serve-static';
 import { databaseConfigured } from './db/pool.js';
 import {
   clampLimit,
@@ -31,15 +33,56 @@ const MAX_FRAMES_TOTAL_BYTES = 12 * 1024 * 1024;
 
 const API_KEY = process.env.API_KEY ?? '';
 
+/**
+ * Separate key for the read routes, typed into the dashboard by a person.
+ *
+ * It exists because `API_KEY` is not a secret in any useful sense: it is inlined into the
+ * mobile bundle at build time, so anyone who unpacks the app has it. That is a tolerable
+ * risk for an ingest route — the worst case is junk reports — but the read routes return
+ * plate numbers, times and locations for identifiable vehicles. Guarding those with the
+ * key that ships in every install would mean publishing them.
+ *
+ * So the dashboard gets its own, and the point is that it is never shipped: it is not in
+ * the dashboard bundle, it is typed in at runtime. `API_KEY` is still accepted on the read
+ * routes, because curl against your own server is how you debug it, but the two can be
+ * rotated independently.
+ *
+ * Unset means the read routes accept only `API_KEY` — fine locally, not fine deployed.
+ */
+const DASHBOARD_KEY = process.env.DASHBOARD_KEY ?? '';
+
 const app = new Hono();
 const frameExtractorService = new FrameExtractorService();
 
+/**
+ * Constant-time comparison against one configured key.
+ *
+ * The length check short-circuits before `timingSafeEqual`, which throws on mismatched
+ * lengths rather than returning false. That does leak the key's length through timing,
+ * which is not worth the complexity of padding to hide.
+ */
+function matchesKey(expected: string, provided: string | undefined): boolean {
+  if (!expected || !provided) return false;
+  const a = Buffer.from(expected);
+  const b = Buffer.from(provided);
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
 function isValidApiKey(provided: string | undefined): boolean {
-  if (!API_KEY || !provided) return false;
-  const expected = Buffer.from(API_KEY);
-  const actual = Buffer.from(provided);
-  if (expected.length !== actual.length) return false;
-  return timingSafeEqual(expected, actual);
+  return matchesKey(API_KEY, provided);
+}
+
+/**
+ * Read access: either key opens it.
+ *
+ * Both branches are evaluated rather than short-circuited on the first match, so the work
+ * done does not reveal which key was tried.
+ */
+function isValidReadKey(provided: string | undefined): boolean {
+  const viaDashboard = matchesKey(DASHBOARD_KEY, provided);
+  const viaApi = matchesKey(API_KEY, provided);
+  return viaDashboard || viaApi;
 }
 
 /**
@@ -140,10 +183,10 @@ app.use('*', async (ctx, next) => {
  * than a relaxed version of the whole thing.
  */
 function rejectRead(ctx: Context) {
-  if (!API_KEY) {
+  if (!API_KEY && !DASHBOARD_KEY) {
     return ctx.json({ message: 'Server is not configured with an API key.' }, 500);
   }
-  if (!isValidApiKey(ctx.req.header('x-api-key'))) {
+  if (!isValidReadKey(ctx.req.header('x-api-key'))) {
     return ctx.json({ message: 'Unauthorized.' }, 401);
   }
   return null;
@@ -360,6 +403,42 @@ app.post('/video-process/', async (ctx) => {
     await fs.rm(tempVideoPath, { force: true });
   }
 });
+
+/**
+ * Serve the built dashboard, when there is one.
+ *
+ * Same origin as the API on purpose. The alternative — hosting the dashboard separately —
+ * would mean configuring CORS and sending the dashboard key across origins, for the
+ * benefit of a second deploy to keep in sync. One origin means neither.
+ *
+ * Registered only if the build exists, so an API with no dashboard built is unaffected
+ * rather than answering a route with nothing behind it. The dashboard's own dev server
+ * proxies `/api` here instead, so this path is not used while developing.
+ */
+const dashboardDir = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../web-dashboard/dist',
+);
+
+if (existsSync(path.join(dashboardDir, 'index.html'))) {
+  // serveStatic resolves `root` against the process's cwd, and cwd differs between `pnpm
+  // --filter` locally and the container. Deriving the relative path here means the absolute
+  // location above stays the source of truth either way.
+  const root = path.relative(process.cwd(), dashboardDir);
+
+  app.get('/dashboard', (ctx) => ctx.redirect('/dashboard/'));
+  app.use(
+    '/dashboard/*',
+    serveStatic({
+      root,
+      rewriteRequestPath: (requestPath) => requestPath.replace(/^\/dashboard/, '') || '/',
+    }),
+  );
+
+  console.log(`Serving dashboard from ${dashboardDir} at /dashboard/`);
+} else {
+  console.log('No dashboard build found; /dashboard is not served. Build apps/web-dashboard to enable it.');
+}
 
 const port = Number(process.env.PORT) || 3000;
 

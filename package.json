@@ -9,6 +9,8 @@
     "api": "pnpm --filter web-api start",
     "mobile": "pnpm --dir apps/mobile start",
     "mobile:install": "pnpm --dir apps/mobile install",
+    "dashboard": "pnpm --filter web-dashboard dev",
+    "dashboard:build": "pnpm --filter web-dashboard build",
     "vision": "$HOME/.venvs/trafik-vision/bin/mlx_vlm.server --model mlx-community/Qwen2.5-VL-7B-Instruct-4bit --port 8080"
   },
   

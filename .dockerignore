@@ -15,6 +15,10 @@ node_modules
 # The mobile app is not part of the API image and its node_modules is large.
 apps/mobile
 
+# A local dashboard build. The image builds its own in stage 1, so sending this would only
+# risk a stale bundle being copied in and make the context larger for nothing.
+apps/web-dashboard/dist
+
 .git
 .gitignore
 .claude

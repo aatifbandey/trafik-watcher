@@ -173,6 +173,15 @@ pnpm vision                           # run vision server
 `DATABASE_URL` is optional — without it the API runs exactly as before, analysing and
 returning reports without keeping them. See [Storing reports](#storing-reports).
 
+**Dashboard** (needs the API running):
+
+```bash
+pnpm dashboard        # http://localhost:5173, proxies /api to localhost:3000
+```
+
+The dev server proxies `/api` to the API, so the browser stays on one origin and there is
+no CORS to configure. Point it elsewhere with `VITE_API_TARGET`.
+
 **Mobile app** (installs separately — see `apps/mobile/README.md` for why):
 
 ```bash
@@ -272,6 +281,7 @@ contains a password:
 printf '%s' 'a-long-random-string'  | gcloud secrets create trafik-api-key   --data-file=-
 printf '%s' 'sk-or-v1-your-key'     | gcloud secrets create openrouter-token --data-file=-
 printf '%s' 'postgresql://...'      | gcloud secrets create trafik-database-url --data-file=-
+printf '%s' 'another-long-random'   | gcloud secrets create trafik-dashboard-key --data-file=-
 ```
 
 Each secret needs `roles/secretmanager.secretAccessor` granted to the service's runtime
@@ -299,7 +309,7 @@ gcloud run deploy trafik-watcher \
   --allow-unauthenticated \
   --cpu 2 --memory 2Gi \
   --concurrency 4 --max-instances 3 --timeout 300 \
-  --set-secrets "API_KEY=trafik-api-key:latest,VISION_API_TOKEN=openrouter-token:latest,DATABASE_URL=trafik-database-url:latest" \
+  --set-secrets "API_KEY=trafik-api-key:latest,VISION_API_TOKEN=openrouter-token:latest,DATABASE_URL=trafik-database-url:latest,DASHBOARD_KEY=trafik-dashboard-key:latest" \
   --set-env-vars "VISION_API_URL=https://openrouter.ai/api/v1/chat/completions,VISION_API_MODEL=qwen/qwen3-vl-235b-a22b-instruct,VISION_MAX_FRAMES=6,VISION_FRAME_MAX_PX=1024,VISION_TIMEOUT_MS=90000"
 ```
 
@@ -351,10 +361,15 @@ to Railway; Railway reads them and ignores the `Dockerfile`'s Cloud Run specific
 | `GET /api/violations/counts` | — | Totals plus `latestId`. Answers "is there anything new?" without fetching rows. |
 | `GET /api/violations` | `?limit=50&before=<id>&all=1` | Newest first, `debug` excluded. Violations only unless `all=1`. |
 | `GET /api/violations/:id/debug` | — | The full diagnostics blob for one row, fetched on demand. |
+| `GET /dashboard/` | — | The built dashboard, when `apps/web-dashboard/dist` exists. Static files, no key. |
 
-Every route except `/health` requires an `x-api-key` header matching `API_KEY`. The read
-routes answer `503` when `DATABASE_URL` is unset, so "nothing recorded yet" and "storage
-was never wired up" cannot be mistaken for each other.
+The ingest routes require `x-api-key` matching `API_KEY`. The read routes accept either
+`DASHBOARD_KEY` or `API_KEY` — see [Two keys, and why](#two-keys-and-why). `/health` and the
+static dashboard files are open; the dashboard's own data comes from the read routes, so the
+page is useless without a key.
+
+The read routes answer `503` when `DATABASE_URL` is unset, so "nothing recorded yet" and
+"storage was never wired up" cannot be mistaken for each other.
 
 Both ingest routes return the same analysis shape:
 
@@ -485,11 +500,57 @@ vision call to summarise facts already in hand would cost money per report and c
 contradict the columns beside it. `model_notes` is the model's own prose — useful to a
 human reading one report, never something to parse or filter on.
 
+## Dashboard
+
+`apps/web-dashboard` is a Vite + React page that lists what the API has stored. In
+production the API serves the built bundle itself at `/dashboard/`, so there is one origin,
+one deploy, and no CORS. In development the Vite dev server proxies `/api` to the API,
+which reproduces the same single-origin arrangement.
+
+It refreshes on a button, never on a timer. **Check for new** is one aggregate query that
+compares `latestId` against what is on screen; **Refresh** refetches the list. A managed
+Postgres that scales to zero bills for being awake, and a tab polling on an interval would
+keep it awake around the clock for nobody's benefit.
+
+### Two keys, and why
+
+| Key | Secret? | Guards |
+| --- | --- | --- |
+| `API_KEY` | **No.** Inlined into the mobile bundle at build time, so anyone who unpacks the app has it. | Ingest routes. Worst case is junk reports. |
+| `DASHBOARD_KEY` | **Yes.** Never shipped; typed into the dashboard by a person. | Read routes. |
+
+The read routes return plate numbers, times and locations for identifiable vehicles.
+Guarding those with the key that ships inside every install would amount to publishing
+them, which is why there is a second key. `API_KEY` is still accepted on the read routes so
+`curl` against your own server works, but the two rotate independently.
+
+The dashboard keeps its key in `sessionStorage`, so it is gone when the tab closes — the
+wrong thing to persist across a browser restart on an unattended machine.
+
+### What the UI is careful about
+
+The backend distinguishes several things that a naive list would flatten, and the page
+preserves each one, because collapsing them produces a confident-looking lie:
+
+- **"Not checked" is its own verdict.** `helmet_checked: false` means the vision model never
+  answered, so `violation: false` is a default rather than a finding. Shown as *Not checked*
+  with its own colour, never as "No violation".
+- **"Not readable" and "Reading discarded" are different.** The first means no plate was
+  found; the second means one was offered and the server refused it as untrustworthy.
+  Different causes, different fixes.
+- **Riders unknown is not zero riders.** A null `person_count` renders as *Riders unknown*.
+- **"Verdict based on" is an evidence set**, not the frame a violation happened in. Labelled
+  that way in the detail panel, for the reason given in [Which frame?](#which-frame).
+- Counters show `—` until the number is actually known, not `0`.
+
+The clean clips are where the plate diagnostics live, so **Show clips with no violation**
+is how you find out *why* plates come back null — not merely a completeness toggle.
+
 ### Privacy
 
 Plate numbers are personal data, and `violations` is a list of identifiable vehicles with
-times and (eventually) locations. The dashboard that reads this must not be reachable with
-the same key that is baked into the mobile bundle.
+times and (eventually) locations. The page sends `noindex, nofollow` and sits behind
+`DASHBOARD_KEY`; it is not a public dashboard and should not be made one.
 
 ## Vision model
 
@@ -604,11 +665,10 @@ pillion is the common rule, but not a universal one.
   `file_url_path`/`thumbnail_path`, which already exist as columns.
 - **No capture location.** `latitude`/`longitude` are in the schema and validated on the
   way in, but the app does not request location permission, so they are always null.
-- **No dashboard.** `GET /api/violations` and `/api/violations/counts` exist for it;
-  nothing consumes them yet. It refreshes on a button, not on a timer — a managed Postgres
-  that scales to zero bills for being awake, and a tab polling on an interval would keep it
-  awake around the clock for nobody's benefit.
+- **No thumbnails in the dashboard**, because there are no stored images to show. This is
+  the same gap as above and the main thing keeping the dashboard from being genuinely
+  useful: a row you cannot look at cannot be checked.
+- **No map**, pending capture coordinates.
 - The analysis is synchronous, so a request is held open for the whole model round trip.
-- One shared API key for every client; it ships inside the app bundle. That also means
-  `captured_by` records a claim, not a verified identity, and that the read routes are not
-  safe to expose to a browser with that key.
+- **No user accounts.** `DASHBOARD_KEY` is one shared password, so `captured_by` records a
+  claim rather than a verified identity, and the dashboard cannot tell who is looking.
