@@ -9,33 +9,28 @@ export const MAX_CLIP_MS = 30_000;
 export const MIN_CLIP_MS = 5_000;
 
 /**
- * Digital zoom applied automatically when recording starts, on a device with no telephoto
- * lens to switch to.
+ * Zoom applied automatically when the record screen opens, as a starting point the operator
+ * can then move in either direction.
  *
  * The unit is the awkward part: `zoom` is a fraction of *this device's* maximum, and
  * expo-camera exposes no way to ask what that maximum is. So this number means different
  * magnifications on different phones — on a 5x device it is modest, on a 50x superzoom it
  * is a lot. That unknowability is the reason to keep it low rather than high.
  *
- * It is a real trade, not a free win. Digital zoom crops the sensor rather than resolving
- * more detail, so it helps only because the recording is then spending its fixed output
- * resolution on the vehicle instead of on sky and tarmac. Against that, a tighter frame
- * makes it easier to lose a moving rider out of shot entirely — and a clip with no rider
- * in it is gated out by YOLO and produces no report at all, which is worse than a report
- * with an unreadable plate.
+ * It is a real trade, not a free win. Zooming helps because the recording then spends its
+ * fixed output resolution on the vehicle instead of on sky and tarmac. Against that, a
+ * tighter frame makes it easier to lose a moving rider out of shot entirely — and a clip
+ * with no rider in it is gated out by YOLO and produces no report at all, which is worse
+ * than a report with an unreadable plate.
+ *
+ * Being a starting point rather than a floor is what makes that trade recoverable: the
+ * operator can pull back to 0 mid-recording when the rider starts to drift out of frame.
+ * An earlier version pinned the telephoto lens instead, which looked better on paper —
+ * real optical magnification rather than a crop — but left `zoom` at 0 on a lens whose
+ * native field of view is already narrow, so there was no way to widen at all. Optical
+ * zoom is not worth a frame you cannot loosen; see the note on lenses in record.tsx.
  */
 export const AUTO_ZOOM_DIGITAL = 0.3;
-
-/**
- * Digital zoom applied when a telephoto lens *was* found and selected.
- *
- * Zero on purpose. The telephoto lens is true optical magnification — it resolves detail
- * that digital zoom can only upscale — so the goal has already been met by better means,
- * and stacking a crop on top of it would compound the field-of-view risk above for no
- * extra real resolution. Raise it only if real footage shows the telephoto framing is
- * still too wide.
- */
-export const AUTO_ZOOM_WITH_TELEPHOTO = 0;
 
 /** The API rejects a request carrying more than this many frames. */
 export const MAX_FRAMES = 12;
