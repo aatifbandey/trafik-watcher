@@ -194,6 +194,27 @@ function CaptureQualityPanel({ debug }: { debug: unknown }) {
     <>
       <h4>Capture quality</h4>
 
+      {/*
+        The image the reader actually saw, shown before any of the numbers.
+
+        It outranks every metric below it because it answers the question they only
+        circle around: a model saying "too blurred" is a claim about a picture nobody has
+        looked at. If you cannot read this either, the camera is the problem and no prompt
+        will help. If you can read it plainly, the reader is the problem.
+      */}
+      {quality.cropDataUrl && (
+        <figure className="crop">
+          <img src={quality.cropDataUrl} alt="The licence plate crop given to the reader" />
+          <figcaption className="muted small">
+            Exactly the image the reader was given
+            {quality.plateWidthPx !== null
+              && ` — ${Math.round(quality.plateWidthPx)}px native`}
+            {quality.cropMaxScale !== null && `, enlarged up to ${quality.cropMaxScale}×`}
+            . If you cannot read it here, no model can.
+          </figcaption>
+        </figure>
+      )}
+
       {widthVerdict ? (
         <div className={`quality quality-${widthVerdict.tone}`}>
           <div className="quality-head">

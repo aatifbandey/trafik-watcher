@@ -120,6 +120,16 @@ export type CaptureQuality = {
   reads: { ok?: boolean; plate?: string | null; rejected?: string; note?: string }[];
   /** Why the stage never ran, when it did not. */
   skippedReason: string | null;
+  /**
+   * The exact image the reader was given, as a data URL, when the server included it.
+   *
+   * The most useful field here by a distance. "Too blurred to read" from a model is a claim
+   * about an image nobody has looked at; seeing it settles in one glance whether the fix
+   * belongs to the camera or the reader.
+   */
+  cropDataUrl: string | null;
+  /** How much the crop was enlarged, as a multiple of its native width. */
+  cropMaxScale: number | null;
 };
 
 /** Narrow `unknown` without trusting its shape — `debug` is free-form by design. */
@@ -156,6 +166,14 @@ export function extractCaptureQuality(debug: unknown): CaptureQuality {
     skippedReason: typeof dig(debug, 'plateStage', 'skippedReason') === 'string'
       ? (dig(debug, 'plateStage', 'skippedReason') as string)
       : null,
+    // Checked for the data: prefix rather than trusted: this value reaches an <img src>,
+    // and `debug` is free-form JSON. A data URL cannot navigate anywhere or carry a
+    // script the way an arbitrary string in that position could.
+    cropDataUrl: typeof dig(best, 'cropDataUrl') === 'string'
+      && (dig(best, 'cropDataUrl') as string).startsWith('data:image/')
+      ? (dig(best, 'cropDataUrl') as string)
+      : null,
+    cropMaxScale: asNum(dig(debug, 'plateStage', 'cropMaxScale')),
   };
 }
 

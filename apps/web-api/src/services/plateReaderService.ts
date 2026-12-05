@@ -39,8 +39,40 @@ const PLATE_READ_FRAMES = Number(process.env.PLATE_READ_FRAMES) || 3;
  */
 const PLATE_CROP_MAX_PX = Number(process.env.PLATE_CROP_MAX_PX) || 768;
 
+/**
+ * Ceiling on how much the crop may be enlarged, as a multiple of its native width.
+ *
+ * `PLATE_CROP_MAX_PX` alone was not enough. A 132px plate scaled to a 768px long edge is a
+ * 5.8x upscale, and measured against a parked motorcycle — no motion blur possible — the
+ * reader's answer to that image was "too blurred to read any characters". Meanwhile the
+ * combined call, which sees the frame merely downscaled and never enlarged, returned a
+ * plate from the same clip.
+ *
+ * Upscaling adds no information, so past some point it only converts a small sharp image
+ * into a large soft one. A vision model trained on natural photographs has every reason to
+ * read that softness as illegibility, because in its training data that is what softness
+ * meant. Capping the factor keeps the glyphs spanning enough patch tokens to be resolvable
+ * while leaving them looking like glyphs rather than like smears.
+ *
+ * Both limits apply, whichever binds first.
+ */
+const PLATE_CROP_MAX_SCALE = Number(process.env.PLATE_CROP_MAX_SCALE) || 3;
+
 /** Margin around the detected plate box, as a fraction of its own size. */
 const PLATE_CROP_PADDING = Number(process.env.PLATE_CROP_PADDING) || 0.15;
+
+/**
+ * Include the enlarged crop in `debug` as a data URL, so it can be looked at.
+ *
+ * On by default while the plate pipeline is being tuned, because the single most expensive
+ * unknown here has been whether a crop the reader called "too blurred" was genuinely
+ * illegible or merely unfamiliar. A human glance settles in a second what a week of prompt
+ * changes cannot: if you cannot read it either, the fix is the camera.
+ *
+ * It costs roughly 100 KB per stored report, so set to `0` once the capture side is
+ * settled.
+ */
+const PLATE_DEBUG_CROPS = process.env.PLATE_DEBUG_CROPS !== '0';
 
 /**
  * How many independent reads must agree before a plate is reported.
@@ -215,17 +247,25 @@ async function findPlateCrop(
   const native = await sharp(upright).extract(plateRegion).toBuffer();
   const sharpness = await sharpnessScore(native);
 
+  const plateWidthPx = plateBox[2] - plateBox[0];
+
+  // Whichever limit binds first: the absolute pixel cap, or the enlargement factor. The
+  // factor is what stops a small plate being blown into a large smear — see
+  // PLATE_CROP_MAX_SCALE.
+  const targetLongEdge = Math.min(
+    PLATE_CROP_MAX_PX,
+    Math.max(1, Math.round(plateRegion.width * PLATE_CROP_MAX_SCALE)),
+  );
+
   const crop = await sharp(native)
-    .resize(PLATE_CROP_MAX_PX, PLATE_CROP_MAX_PX, {
+    .resize(targetLongEdge, targetLongEdge, {
       fit: 'inside',
       kernel: 'lanczos3',
-      // Enlarging is the entire point; see PLATE_CROP_MAX_PX.
+      // Enlarging up to the cap above is the point; see PLATE_CROP_MAX_PX.
       withoutEnlargement: false,
     })
     .jpeg({ quality: 92 })
     .toBuffer();
-
-  const plateWidthPx = plateBox[2] - plateBox[0];
 
   return {
     frameIndex,
@@ -386,7 +426,8 @@ export async function readPlateFromFrames(
       plateFrameIndex,
       minAgreement: PLATE_MIN_AGREEMENT,
       cropMaxPx: PLATE_CROP_MAX_PX,
-      candidates: chosen.map((candidate) => ({
+      cropMaxScale: PLATE_CROP_MAX_SCALE,
+      candidates: chosen.map((candidate, index) => ({
         frameIndex: candidate.frameIndex,
         // The number to look at when plates come back null: below roughly 60-80px there is
         // not enough detail in the source for any reader to recover, and the fix is the
@@ -395,6 +436,12 @@ export async function readPlateFromFrames(
         detectionConfidence: Number(candidate.detectionConfidence.toFixed(3)),
         sharpness: Math.round(candidate.sharpness),
         cropBytes: candidate.crop.length,
+        // Only the best candidate carries its image, to keep the stored row to roughly one
+        // crop rather than one per read. It is exactly the bytes the model was given, so
+        // what you see is what it saw — the point of including it at all.
+        cropDataUrl: PLATE_DEBUG_CROPS && index === 0
+          ? `data:image/jpeg;base64,${candidate.crop.toString('base64')}`
+          : undefined,
       })),
       reads: reads.map((read) => ({
         ok: read.ok,

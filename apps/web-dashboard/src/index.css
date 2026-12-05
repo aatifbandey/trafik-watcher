@@ -222,6 +222,22 @@ button.ghost:hover:not(:disabled) { background: var(--surface-2); }
          gap: 0.25rem; font-size: 0.875rem; }
 .refused { color: var(--unchecked); }
 
+/* The plate crop. Dark, flat backdrop so the eye judges the plate rather than the page,
+   and no max-width constraint below the natural size — shrinking it would hide exactly
+   the detail it is here to show. */
+.crop { margin: 0 0 0.85rem; }
+.crop img {
+  display: block;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #000;
+  /* Nearest-neighbour would misrepresent what the model saw; the crop is already
+     resampled server-side, so the browser should not resample it again differently. */
+  image-rendering: auto;
+}
+.crop figcaption { margin-top: 0.3rem; }
+
 .more { width: 100%; margin-top: 0.75rem; padding: 0.6rem;
         background: transparent; border: 1px solid var(--border); color: var(--text); }
 .more:hover:not(:disabled) { background: var(--surface-2); }
