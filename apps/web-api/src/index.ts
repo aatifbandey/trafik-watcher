@@ -163,6 +163,7 @@ function analysisResponse(analysis: ContentAnalysis, extra: Record<string, unkno
     overloaded: analysis.overloaded,
     plate: analysis.plate,
     plateDiscarded: analysis.plateDiscarded,
+    plateUnverified: analysis.plateUnverified,
     plateSource: analysis.plateSource,
     plateFrameIndex: analysis.plateFrameIndex,
     violationReasons: analysis.violationReasons,

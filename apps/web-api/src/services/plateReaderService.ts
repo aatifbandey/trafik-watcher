@@ -56,10 +56,24 @@ const PLATE_CROP_MAX_PX = Number(process.env.PLATE_CROP_MAX_PX) || 768;
  *
  * Both limits apply, whichever binds first.
  */
-const PLATE_CROP_MAX_SCALE = Number(process.env.PLATE_CROP_MAX_SCALE) || 3;
+const PLATE_CROP_MAX_SCALE = Number(process.env.PLATE_CROP_MAX_SCALE) || 4;
 
-/** Margin around the detected plate box, as a fraction of its own size. */
-const PLATE_CROP_PADDING = Number(process.env.PLATE_CROP_PADDING) || 0.15;
+/**
+ * Margin around the detected plate box, as a fraction of its own size.
+ *
+ * Raised from 0.15 after this stage failed on every single clip it was ever given, while
+ * the combined call — which sees the whole vehicle — read plates from the same frames
+ * repeatedly. At 0.15 the model receives a bare rectangle of characters and nothing else.
+ * The combined call sees a motorcycle, so it knows it is looking at the rear of a bike
+ * where a plate belongs, roughly how big the characters should be, and which way up they
+ * go. Stripped of that, a slightly soft plate is indistinguishable from noise, and the
+ * answer came back "too blurred" every time.
+ *
+ * 0.6 keeps the plate dominant in the frame while leaving enough of the machine around it
+ * to be recognisable as one. The cost is that the plate occupies less of the crop, which is
+ * why the enlargement cap went up alongside it.
+ */
+const PLATE_CROP_PADDING = Number(process.env.PLATE_CROP_PADDING) || 0.6;
 
 /**
  * Include the enlarged crop in `debug` as a data URL, so it can be looked at.

@@ -208,6 +208,17 @@ create index if not exists violations_plate_idx
 create index if not exists violations_captured_at_idx
   on violations (captured_at desc nulls last);
 
+-- Columns added after the table first shipped.
+--
+-- `create table if not exists` above does nothing on an existing table, so a new column has
+-- to be added explicitly. `add column if not exists` keeps the whole file idempotent, which
+-- is what lets db:migrate stay safe to re-run.
+alter table violations
+  -- A plate a model did read but which no second independent read confirmed. Deliberately
+  -- NOT merged into `plate`: that column is corroborated and safe to act on, this one is a
+  -- lead to check against the footage by hand. Any UI showing it must label it unverified.
+  add column if not exists plate_unverified text;
+
 -- Row-level security, on with no policies, which denies every row to every role that does
 -- not bypass RLS.
 --

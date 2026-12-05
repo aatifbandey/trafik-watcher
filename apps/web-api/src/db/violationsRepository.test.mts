@@ -87,7 +87,7 @@ console.log('\nbuildSummary');
 const base: ContentAnalysis = {
   human: true, ridingVehicle: true, helmet: false, violation: false, helmetChecked: true,
   personCount: 1, maxRiders: 2, overloaded: false, plate: null, plateDiscarded: false,
-  plateSource: 'none', violationReasons: [], confidence: 0.9, analysis: '',
+  plateSource: 'none', plateUnverified: null, violationReasons: [], confidence: 0.9, analysis: '',
   riderFrameIndexes: [], visionFrameIndexes: [], plateFrameIndex: null, debug: {},
 };
 

@@ -299,6 +299,30 @@ function Plate({ report }: { report: ViolationReport }) {
     );
   }
 
+  /**
+   * A reading that exists but was not corroborated.
+   *
+   * Shown, because withholding the only lead there is helps nobody — and labelled
+   * unverified in the same breath, because one model reading one image gets a character
+   * wrong often enough to name a different vehicle. The visual treatment is deliberately
+   * unlike a confirmed plate: dimmer, smaller, and under a heading that says so.
+   */
+  if (report.plateUnverified) {
+    return (
+      <View style={styles.card}>
+        <Text style={styles.sectionLabel}>NUMBER PLATE — UNVERIFIED</Text>
+        <Text style={styles.plateUnverifiedValue} selectable>
+          {report.plateUnverified}
+        </Text>
+        <Text style={styles.cardBody}>
+          One read produced this and nothing confirmed it, so it is not being reported as
+          the plate. Check it against the footage yourself before using it — a single
+          character wrong names somebody else&apos;s vehicle.
+        </Text>
+      </View>
+    );
+  }
+
   return (
     <View style={styles.card}>
       <Text style={styles.sectionLabel}>NUMBER PLATE</Text>
@@ -387,6 +411,19 @@ const styles = StyleSheet.create({
   },
   plateCaveat: { color: colors.textMuted, fontSize: 12, lineHeight: 18 },
   plateMissing: { color: colors.warning, fontSize: 17, fontWeight: '700' },
+  /**
+   * An uncorroborated reading. Monospace like a real plate, because the characters still
+   * need telling apart — but deliberately smaller and in the warning colour, so it never
+   * reads as a confirmed identification at a glance.
+   */
+  plateUnverifiedValue: {
+    color: colors.warning,
+    fontSize: 20,
+    fontWeight: '700',
+    letterSpacing: 2,
+    marginBottom: spacing.xs,
+    fontFamily: Platform.select({ ios: 'Courier', android: 'monospace', default: 'monospace' }),
+  },
 
   framesBlock: { gap: spacing.sm },
   filmstrip: { gap: spacing.sm, paddingRight: spacing.lg },

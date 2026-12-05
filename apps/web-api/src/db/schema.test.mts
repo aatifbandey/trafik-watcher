@@ -45,11 +45,23 @@ const rawSchema = await fs.readFile(path.join(__dirname, 'schema.sql'), 'utf8');
 const withoutCheck = rawSchema.replace(/ check \(id ~ '[^']*'\)/, '');
 ok('the id CHECK constraint was present and stripped for pg-mem', withoutCheck !== rawSchema);
 
-const schema = withoutCheck.replace(
+const withoutRls = withoutCheck.replace(
   /alter table violations enable row level security;/,
   '',
 );
-ok('the RLS statement was present and stripped for pg-mem', schema !== withoutCheck);
+ok('the RLS statement was present and stripped for pg-mem', withoutRls !== withoutCheck);
+
+//   3. `alter table ... add column if not exists` — pg-mem cannot parse it either. The
+//      post-ship column additions are folded into the CREATE for this run, so the column
+//      set below is still checked; that the ALTER form works on real Postgres is confirmed
+//      by live.verify.mts, which counts the columns against the actual catalog.
+const schema = withoutRls
+  .replace(/alter table violations\s+[^;]*add column if not exists[^;]*;/g, '')
+  .replace(
+    /debug jsonb not null default '\{\}'::jsonb/,
+    "debug jsonb not null default '{}'::jsonb,\n  plate_unverified text",
+  );
+ok('the post-ship ALTER was present and folded in for pg-mem', schema !== withoutRls);
 
 console.log('\nschema.sql execution');
 try {
@@ -77,7 +89,7 @@ const expected = [
   'id', 'created_at', 'captured_at', 'duration_ms', 'captured_by',
   'latitude', 'longitude', 'location_accuracy_m',
   'violation', 'reasons', 'helmet_checked', 'helmet', 'person_count', 'max_riders',
-  'confidence', 'plate', 'plate_source', 'plate_discarded',
+  'confidence', 'plate', 'plate_source', 'plate_discarded', 'plate_unverified',
   'frame_count', 'rider_frame_indexes', 'violation_frame_indexes', 'plate_frame_index',
   'file_url_path', 'thumbnail_path', 'summary', 'model_notes', 'debug',
 ];

@@ -252,3 +252,14 @@ button.ghost:hover:not(:disabled) { background: var(--surface-2); }
   .chevron { position: absolute; right: 0.9rem; }
   .row { position: relative; }
 }
+
+/* An uncorroborated reading. Monospace like a real plate so characters stay
+   distinguishable, but in the warning colour and with the "?" marker from describePlate,
+   so it never reads as a confirmed identification. */
+.plate-unverified {
+  font-family: var(--mono);
+  font-size: 0.95rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--unchecked);
+}

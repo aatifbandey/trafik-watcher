@@ -35,6 +35,15 @@ export type ViolationReport = {
    * opposed to no plate being visible at all. The rejected text is deliberately not sent.
    */
   plateDiscarded: boolean;
+  /**
+   * A plate one model read that no second read confirmed.
+   *
+   * NOT the vehicle's plate, and must never be rendered as if it were. It is a lead to
+   * check against the footage by hand — one model reading one image gets a character wrong
+   * often enough to name somebody else's vehicle, which is why it is kept out of `plate`.
+   * Shown only with an explicit "unverified" label.
+   */
+  plateUnverified?: string | null;
   /** Which rules were broken: 'no-helmet', 'overloaded'. Both can appear at once. */
   violationReasons: string[];
   confidence: number;

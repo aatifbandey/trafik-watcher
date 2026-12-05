@@ -100,6 +100,16 @@ export function ViolationRow({ violation, apiKey }: { violation: Violation; apiK
               note={location ? undefined : 'the app does not request location permission yet'}
             />
             <Fact
+              label="Unverified reading"
+              value={violation.plate_unverified ?? '—'}
+              note={
+                violation.plate_unverified && !violation.plate
+                  ? 'one read produced this and nothing confirmed it — check it against the '
+                    + 'footage before using it'
+                  : undefined
+              }
+            />
+            <Fact
               label="Plate source"
               value={violation.plate_source ?? '—'}
               note={

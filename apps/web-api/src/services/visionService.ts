@@ -127,8 +127,11 @@ const PROMPT = 'These are sample frames from a video clip that a local YOLO mode
  * about riders, helmets and which vehicle to pick is not just unnecessary but misleading —
  * there is no vehicle in the picture to find.
  */
-const PLATE_PROMPT = 'This image is a close crop of a single vehicle licence plate, enlarged. '
-  + 'Transcribe the registration characters on it and nothing else. '
+const PLATE_PROMPT = 'This image is a crop from a traffic photograph, centred on a vehicle\'s '
+  + 'licence plate, enlarged. It is a real roadside photograph, so expect some softness, '
+  + 'motion blur, glare and a non-frontal angle — that is normal and does not by itself mean '
+  + 'the plate is unreadable. Look carefully before deciding. '
+  + 'Transcribe the registration characters and nothing else. '
   + 'Respond with JSON only (no markdown, no commentary), matching exactly this shape: '
   + '{"plate": string or null, "confidence": number between 0 and 1, "note": string}. '
   + '"plate" is the characters exactly as they appear, in reading order. '
@@ -136,11 +139,15 @@ const PLATE_PROMPT = 'This image is a close crop of a single vehicle licence pla
   + 'then the bottom line. '
   + 'Ignore anything that is not part of the registration itself: country or state badges, '
   + 'hologram stickers, dealer names, slogans, screw heads and the frame around the plate. '
-  + 'Use null — not a partial string — if the crop does not contain a readable plate, if it '
-  + 'is too blurred or too small to read, or if you can make out only some of the characters. '
-  + 'Do not infer missing characters from the plate format, the region, or what would look '
+  + 'Report every character you can genuinely resolve. If you can read the whole plate, give '
+  + 'it, and put your degree of certainty in "confidence" — a reading you are only moderately '
+  + 'sure of is still worth reporting with a lower confidence, because it is checked against '
+  + 'other frames before being used. '
+  + 'Use null — not a partial string — only if you genuinely cannot resolve the characters, '
+  + 'or if you can make out just some of them. '
+  + 'Never infer missing characters from the plate format, the region, or what would look '
   + 'plausible: a plate with one character wrong identifies somebody else\'s vehicle, which '
-  + 'is worse than reporting none. '
+  + 'is worse than reporting none. Guessing is the one thing worse than reporting null. '
   + 'Put any uncertainty in "note", never in "plate".';
 
 function extractJson(content: string): Record<string, unknown> | null {

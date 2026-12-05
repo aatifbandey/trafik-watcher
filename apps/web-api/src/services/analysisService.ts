@@ -41,6 +41,18 @@ export type ContentAnalysis = {
    * reading was discarded" can be told apart — different problems with different fixes.
    */
   plateDiscarded: boolean;
+  /**
+   * A plate that a model did read, but which no second independent read confirmed.
+   *
+   * Reported separately from `plate` and never merged into it. The distinction is the whole
+   * point: `plate` is corroborated and safe to act on, this is one model's opinion and is
+   * only safe to check against the footage by hand. Showing it as the plate would be the
+   * wrong-vehicle failure this codebase refuses everywhere; hiding it entirely throws away
+   * the only lead there is.
+   *
+   * Clients must label it as unverified wherever they show it.
+   */
+  plateUnverified: string | null;
   /** Which stage produced `plate`: the dedicated reader, the combined call, or neither. */
   plateSource: 'plate-stage' | 'combined-call' | 'none';
   /**
@@ -388,6 +400,9 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
       plate,
       // A reading existed and was withheld, rather than nothing being legible at all.
       plateDiscarded: plate === null && (plateUnverified !== null || readRejected),
+      // No combined call happens on this branch, so the plate stage's own uncorroborated
+      // reading is the only lead there can be.
+      plateUnverified: plate === null ? plateUnverified : null,
       plateSource: plate ? 'plate-stage' : 'none',
       violationReasons: [],
       confidence: 0,
@@ -504,6 +519,13 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
       ? 'combined-call'
       : 'none';
 
+  // The best reading nobody confirmed. Offered for a human to check against the footage,
+  // never as the plate. The plate stage's own reading is preferred when both exist, since
+  // it came off a crop of the plate rather than off the whole scene.
+  const plateUnverified = plate === null
+    ? plateStage.unverified ?? combinedCallPlate
+    : null;
+
   // Only the dedicated stage knows which frame its reading came from. The combined call is
   // handed a batch of frames and returns one answer, so a plate from that route has no
   // single source frame — null rather than a guess at the most likely one.
@@ -550,6 +572,7 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
     overloaded,
     plate,
     plateDiscarded,
+    plateUnverified,
     plateSource,
     violationReasons,
     confidence: visionResult.confidence ?? 0,

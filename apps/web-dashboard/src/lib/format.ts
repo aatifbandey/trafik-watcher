@@ -45,8 +45,16 @@ export function formatDuration(ms: number | null): string {
  * a model offered one and the server refused it as untrustworthy. Collapsing them would
  * hide the distinction the server went to trouble to preserve.
  */
-export function describePlate(violation: Violation): { text: string; tone: 'known' | 'unknown' | 'refused' } {
+export function describePlate(
+  violation: Violation,
+): { text: string; tone: 'known' | 'unknown' | 'refused' | 'unverified' } {
   if (violation.plate) return { text: violation.plate, tone: 'known' };
+  // An uncorroborated reading is shown, because withholding the only lead there is helps
+  // nobody — but with a marker and its own colour so it can never be mistaken at a glance
+  // for a confirmed identification.
+  if (violation.plate_unverified) {
+    return { text: `${violation.plate_unverified} ?`, tone: 'unverified' };
+  }
   if (violation.plate_discarded) return { text: 'Reading discarded', tone: 'refused' };
   return { text: 'Not readable', tone: 'unknown' };
 }

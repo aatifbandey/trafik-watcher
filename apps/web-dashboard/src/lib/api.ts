@@ -43,6 +43,13 @@ export type Violation = {
   plate_source: string | null;
   /** True when a reading was offered and refused. A different thing from no plate at all. */
   plate_discarded: boolean;
+  /**
+   * A plate one model read that no second read confirmed. NOT the vehicle's plate.
+   *
+   * Rendered only with an explicit unverified label, and never in place of `plate`: a
+   * single character wrong names somebody else's vehicle.
+   */
+  plate_unverified: string | null;
   frame_count: number | null;
   rider_frame_indexes: number[];
   /** The frames the verdict was based on. An evidence set, not "the frame it happened in". */
