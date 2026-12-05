@@ -77,7 +77,9 @@ export function buildSummary(analysis: ContentAnalysis): string {
   const subject = analysis.plate ? `Vehicle ${analysis.plate}` : 'Unidentified vehicle';
 
   if (!analysis.ridingVehicle) {
-    return 'No rider on a vehicle found in this clip.';
+    // Worded as an outcome, not a fault. A parked vehicle with nobody on it produces
+    // exactly this, and it is the pipeline working rather than a model that failed.
+    return 'No rider on a vehicle was found in this clip, so nothing was assessed.';
   }
 
   if (!analysis.helmetChecked) {

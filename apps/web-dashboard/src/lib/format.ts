@@ -61,6 +61,14 @@ export function describePlate(violation: Violation): { text: string; tone: 'know
 export function describeVerdict(
   violation: Violation,
 ): { text: string; tone: 'violation' | 'clear' | 'unchecked' } {
+  // "No rider" and "not checked" are different outcomes. The first means the local detector
+  // found nobody on a vehicle and the vision model was deliberately never asked — a parked
+  // bike with nobody on it lands here, and that is the pipeline working. The second means
+  // the model was asked and did not answer. Showing both as "Not checked" reads as a model
+  // failure in a case where nothing failed.
+  if (violation.rider_frame_indexes.length === 0 && !violation.helmet_checked) {
+    return { text: 'No rider found', tone: 'unchecked' };
+  }
   if (!violation.helmet_checked) return { text: 'Not checked', tone: 'unchecked' };
   if (violation.violation) {
     return { text: violation.reasons.map(describeReason).join(' + '), tone: 'violation' };

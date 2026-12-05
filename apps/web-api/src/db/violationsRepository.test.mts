@@ -92,7 +92,7 @@ const base: ContentAnalysis = {
 };
 
 check('no rider', buildSummary({ ...base, ridingVehicle: false }),
-  'No rider on a vehicle found in this clip.');
+  'No rider on a vehicle was found in this clip, so nothing was assessed.');
 check('unchecked', buildSummary({ ...base, helmetChecked: false }),
   'Unidentified vehicle: rider found, but the helmet check did not complete — not assessed.');
 check('clean with plate', buildSummary({ ...base, plate: 'UNV 802' }),

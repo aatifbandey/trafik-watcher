@@ -304,13 +304,26 @@ function Plate({ report }: { report: ViolationReport }) {
       <Text style={styles.sectionLabel}>NUMBER PLATE</Text>
       <Text style={styles.plateMissing}>Not readable</Text>
       <Text style={styles.cardBody}>
-        {!report.helmetChecked
-          ? 'The vision model was not reached, so the plate was never checked.'
-          : report.plateDiscarded
-            ? 'A reading was offered but did not look like a whole plate, so it was discarded '
-              + 'rather than shown. Showing a half-read plate would name the wrong vehicle.'
-            : 'No plate was legible in these frames — too small, blurred, angled away or out of '
-              + 'shot. A partly readable plate is reported as none rather than guessed at.'}
+        {/*
+          `helmetChecked: false` has two causes that look identical here and are not:
+          the local detector found no rider on a vehicle, so the vision model was never
+          asked; or it was asked and could not be reached. The first is the pipeline
+          working — a parked bike with nobody on it should produce exactly this — and
+          reporting it as a model failure sent someone looking for an outage that was not
+          happening. `ridingVehicle` is what separates them.
+        */}
+        {!report.ridingVehicle
+          ? 'No rider on a vehicle was found in this clip, so there was nothing to read a '
+            + 'plate from. If the vehicle was parked with nobody on it, that is the expected '
+            + 'result rather than a failure.'
+          : !report.helmetChecked
+            ? 'The vision model was not reached, so the plate was never checked.'
+            : report.plateDiscarded
+              ? 'A reading was offered but was not corroborated by a second independent read, '
+                + 'so it was discarded rather than shown. An uncorroborated plate is wrong '
+                + 'often enough to name somebody else\'s vehicle.'
+              : 'No plate was legible in these frames — too small, blurred, angled away or out '
+                + 'of shot. A partly readable plate is reported as none rather than guessed at.'}
       </Text>
     </View>
   );
