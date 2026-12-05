@@ -209,9 +209,15 @@ Two mechanisms, preferred in this order:
    only enlarge, which is exactly the distinction a plate turns on. No digital zoom is
    stacked on top (`AUTO_ZOOM_WITH_TELEPHOTO = 0`) — the goal is already met by better
    means, and compounding it would only narrow the field of view further.
-2. **Digital zoom**, `AUTO_ZOOM_DIGITAL = 0.3`, on Android and on iPhones with no
+2. **Digital zoom**, `AUTO_ZOOM_DIGITAL = 0.1`, on Android and on iPhones with no
    telephoto. `selectedLens` and `getAvailableLensesAsync` are both iOS-only, so there is
-   no lens path on Android at all.
+   no lens path on Android at all. Lowered from 0.3 after roadside testing — 30% of an
+   unknown maximum was too tight to hold a moving rider.
+
+**If the pill reads a percentage rather than a lens name, this phone has no telephoto.**
+Base-model iPhones ship wide and ultra-wide only; telephoto is a Pro-line feature. On such
+a device there is no optical path at all and every bit of zoom is a crop, which is worth
+knowing before blaming the reader for a plate it could not have resolved.
 
 Switching lenses tears down and rebuilds the capture session, so the code waits for
 `onCameraReady` to fire a *second* time before recording — bounded by a timeout, since

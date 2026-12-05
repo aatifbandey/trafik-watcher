@@ -23,8 +23,13 @@ export const MIN_CLIP_MS = 5_000;
  * makes it easier to lose a moving rider out of shot entirely — and a clip with no rider
  * in it is gated out by YOLO and produces no report at all, which is worse than a report
  * with an unreadable plate.
+ *
+ * Lowered from 0.3 after roadside testing: 30% of an unknown maximum was too tight to hold
+ * a moving rider, which is the losing side of that trade. 0.1 leaves the operator zooming
+ * *in* from a frame they can actually keep the subject inside, rather than zooming out of
+ * one they cannot.
  */
-export const AUTO_ZOOM_DIGITAL = 0.3;
+export const AUTO_ZOOM_DIGITAL = 0.1;
 
 /**
  * Digital zoom applied when a telephoto lens *was* found and selected.
