@@ -254,30 +254,48 @@ async function cropRegion(
 }
 
 /**
- * Two-stage violation check shared by every ingest route.
+ * Three-stage analysis shared by every ingest route.
  *
- * Stage 1 is the local YOLO model, cheap enough to run on every frame. It acts as a gate:
- * if no frame holds both a person and a vehicle, there is nothing a helmet check could be
- * about, so the vision model is never called.
+ * Stage 1 is the local YOLO model, cheap enough to run on every frame. It produces two
+ * different gates, which is the part worth being careful about:
  *
- * Stage 2 asks the vision model about the helmet, but only about the frames YOLO actually
- * found a rider in. Feeding it frames of empty road wastes the budget and invites the
- * model to answer about the wrong part of the clip.
+ * - The **rider** gate (a person AND a vehicle) controls the helmet question. With nobody
+ *   on a machine there is nothing a helmet rule could be about, so the vision model is not
+ *   called and no violation can be asserted.
+ * - The **vehicle** gate (a vehicle, rider or not) controls the plate. A plate belongs to
+ *   the machine, not to whoever is on it.
+ *
+ * Conflating those two was a bug. The plate stage used to receive only rider frames, so a
+ * parked motorcycle — detected perfectly well by YOLO, labels `["motorcycle", "car"]` —
+ * had its plate never even attempted. Reading the plate of a stationary vehicle is a
+ * perfectly reasonable thing to want, and nothing about it depends on a rider.
+ *
+ * Stage 2 asks the vision model about the helmet, over rider frames only. Feeding it
+ * frames of empty road wastes the budget and invites it to answer about the wrong part of
+ * the clip.
+ *
+ * Stage 3 reads the plate off its own crops, over vehicle frames.
  */
 export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> {
   const detectedLabels = new Set<string>();
+
   // The subject box travels with its own frame: boxes are in that frame's pixel
   // coordinates, so pairing one with a different frame would crop the wrong region.
   //
   // `frameIndex` is the frame's position in what the client uploaded, carried alongside
-  // because this array holds only the rider frames. Renumbering them 0..n downstream would
-  // produce indexes that point at nothing a human could go and look at.
-  const riderFrames: Array<{
+  // because these arrays hold subsets. Renumbering them 0..n downstream would produce
+  // indexes that point at nothing a human could go and look at.
+  type InspectedFrame = {
     frame: Buffer;
     subjectBox: Box | null;
     vehicleBox: Box | null;
     frameIndex: number;
-  }> = [];
+  };
+
+  const riderFrames: InspectedFrame[] = [];
+  // Every frame holding a vehicle, whether or not anyone is on it. A superset of
+  // riderFrames, and what the plate stage works from.
+  const vehicleFrames: InspectedFrame[] = [];
   let yoloPeopleOnTwoWheeler = 0;
 
   // Every frame is scored, rather than stopping at the first hit, because the frames a
@@ -286,12 +304,19 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
     const { riderFound, labels, peopleOnTwoWheeler, subjectBox, vehicleBox } =
       await yoloService.inspectFrame(frame);
     labels.forEach((label) => detectedLabels.add(label));
-    if (riderFound) riderFrames.push({ frame, subjectBox, vehicleBox, frameIndex });
+
+    const inspected: InspectedFrame = { frame, subjectBox, vehicleBox, frameIndex };
+    if (riderFound) riderFrames.push(inspected);
+    // A vehicle box is produced whenever any vehicle was detected — `pickSubject` does not
+    // require a person — so this is the honest test for "is there a machine here".
+    if (vehicleBox) vehicleFrames.push(inspected);
+
     // Max rather than sum: the same riders reappear in consecutive frames of one clip.
     yoloPeopleOnTwoWheeler = Math.max(yoloPeopleOnTwoWheeler, peopleOnTwoWheeler);
   }
 
   const riderFrameIndexes = riderFrames.map((entry) => entry.frameIndex);
+  const vehicleFrameIndexes = vehicleFrames.map((entry) => entry.frameIndex);
 
   // What the phone actually uploaded, as decoded here.
   //
@@ -322,6 +347,11 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
     riderVehicleDetected: riderFrames.length > 0,
     riderFrameCount: riderFrames.length,
     riderFrameIndexes,
+    // Separate from the rider figures on purpose: a clip can hold a vehicle with nobody on
+    // it, which is a plate to read but not a violation to assess.
+    vehicleDetected: vehicleFrames.length > 0,
+    vehicleFrameCount: vehicleFrames.length,
+    vehicleFrameIndexes,
     // Reported for comparison only, never used to decide the verdict. Box overlap cannot
     // tell a third rider from someone standing behind the bike, and occlusion makes it
     // undercount, so a disagreement with the vision model's count is informative rather
@@ -330,6 +360,22 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
   };
 
   if (riderFrames.length === 0) {
+    /**
+     * No rider, so no helmet question — but still read the plate if there is a machine.
+     *
+     * This branch used to return immediately with `plate: null`, which meant a parked
+     * vehicle's plate was never attempted however clearly YOLO had seen the vehicle. The
+     * helmet rule needs a rider; a registration plate does not.
+     */
+    const parkedPlateStage = vehicleFrames.length > 0
+      ? await readPlateFromFrames(vehicleFrames)
+      : null;
+
+    const plate = parkedPlateStage?.plate ?? null;
+    const plateUnverified = parkedPlateStage?.unverified ?? null;
+    const readRejected = Array.isArray(parkedPlateStage?.debug?.reads)
+      && (parkedPlateStage.debug.reads as Array<{ rejected?: string }>).some((r) => r.rejected);
+
     return {
       human: detectedLabels.has(PERSON_CLASS),
       ridingVehicle: false,
@@ -339,16 +385,38 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
       personCount: null,
       maxRiders: MAX_RIDERS,
       overloaded: false,
-      plate: null,
-      plateDiscarded: false,
-      plateSource: 'none',
+      plate,
+      // A reading existed and was withheld, rather than nothing being legible at all.
+      plateDiscarded: plate === null && (plateUnverified !== null || readRejected),
+      plateSource: plate ? 'plate-stage' : 'none',
       violationReasons: [],
       confidence: 0,
-      analysis: 'Local YOLO detection found no rider-on-vehicle in the sampled frames; vision model was not called.',
+      analysis: vehicleFrames.length === 0
+        ? 'Local YOLO detection found no vehicle in the sampled frames, so nothing was assessed.'
+        : plate
+          ? `No rider was on the vehicle, so no helmet check applies. The plate was read as ${plate}.`
+          : 'A vehicle was found with no rider on it, so no helmet check applies. The plate '
+            + 'could not be read from these frames.',
       riderFrameIndexes,
       visionFrameIndexes: [],
-      plateFrameIndex: null,
-      debug: { yolo: yoloDebug },
+      plateFrameIndex: plate ? parkedPlateStage?.plateFrameIndex ?? null : null,
+      debug: {
+        yolo: yoloDebug,
+        plateStage: parkedPlateStage
+          ? {
+            ran: parkedPlateStage.ran,
+            skippedReason: parkedPlateStage.skippedReason,
+            plate: parkedPlateStage.plate,
+            agreement: parkedPlateStage.agreement,
+            unverified: plateUnverified,
+            source: plate ? 'plate-stage' : 'none',
+            // Recorded so this branch is distinguishable from the rider path, where the
+            // combined call also gets a say.
+            ranWithoutRider: true,
+            ...parkedPlateStage.debug,
+          }
+          : { ran: false, skippedReason: 'no vehicle detected in any frame' },
+      },
     };
   }
 
@@ -376,7 +444,9 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
   // stage's latency to every report for no benefit.
   const [visionResult, plateStage] = await Promise.all([
     visionService.inspectFrames(visionFrames),
-    readPlateFromFrames(riderFrames),
+    // Vehicle frames, not rider frames: the plate belongs to the machine, and a frame where
+    // the rider has moved out of shot can still hold the clearest view of the plate.
+    readPlateFromFrames(vehicleFrames.length > 0 ? vehicleFrames : riderFrames),
   ]);
 
   // Only trust a count that came back from a model that actually answered. Everything else

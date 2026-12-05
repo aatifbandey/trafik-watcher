@@ -374,7 +374,12 @@ export function consensus(
 }
 
 /**
- * Run the plate stage over the frames YOLO found a rider in.
+ * Run the plate stage over the frames YOLO found a vehicle in.
+ *
+ * Vehicle frames, not rider frames. A plate belongs to the machine, so whether anyone is
+ * sitting on it is irrelevant here — and feeding this only rider frames meant a parked
+ * motorcycle's plate was never attempted at all. It also helps the ridden case: a frame
+ * where the rider has moved out of shot can still hold the clearest view of the plate.
  */
 export async function readPlateFromFrames(
   frames: Array<{
