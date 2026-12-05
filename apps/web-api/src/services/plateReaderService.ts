@@ -104,6 +104,14 @@ export type PlateStageResult = {
   /** How many independent reads produced exactly this plate. */
   agreement: number;
   /**
+   * A reading that was produced but not corroborated, so `plate` stayed null.
+   *
+   * Diagnostic only, and deliberately never promoted to `plate`: it exists so that "nothing
+   * was legible" and "one read said this and nothing confirmed it" remain different
+   * answers, which need different fixes — more capture versus more read attempts.
+   */
+  unverified?: string | null;
+  /**
    * Which uploaded frame the reported plate was read from, or null when there is no plate.
    *
    * Exact, unlike the helmet verdict: each crop is read in its own call, so the winning
@@ -296,9 +304,23 @@ async function findPlateCrop(
  */
 export function consensus(
   reads: PlateReadResult[],
-): { plate: string | null; agreement: number; readIndex: number | null } {
+): {
+  plate: string | null;
+  agreement: number;
+  readIndex: number | null;
+  /**
+   * The best reading that did NOT reach the agreement threshold.
+   *
+   * Surfaced rather than silently dropped so "no plate was legible" stays distinguishable
+   * from "one read produced this and it was not corroborated". It is diagnostic only and
+   * must never be reported as the vehicle's plate.
+   */
+  unverified: string | null;
+} {
   const valid = reads.filter((read) => read.ok && read.plate);
-  if (valid.length === 0) return { plate: null, agreement: 0, readIndex: null };
+  if (valid.length === 0) {
+    return { plate: null, agreement: 0, readIndex: null, unverified: null };
+  }
 
   const groups = new Map<string, PlateReadResult[]>();
   for (const read of valid) {
@@ -312,21 +334,43 @@ export function consensus(
   for (const group of groups.values()) {
     if (!winner || group.length > winner.length) winner = group;
   }
-  if (!winner) return { plate: null, agreement: 0, readIndex: null };
-
-  // With fewer successful reads than the threshold, require all of them rather than
-  // refusing outright. A null from another frame means "could not read it", which is not
-  // evidence against the frame that could — and refusing here would be stricter than the
-  // single-call behaviour this stage replaces.
-  const required = Math.min(PLATE_MIN_AGREEMENT, valid.length);
-  if (winner.length < required) return { plate: null, agreement: winner.length, readIndex: null };
+  if (!winner) return { plate: null, agreement: 0, readIndex: null, unverified: null };
 
   const bestRead = winner.reduce((a, b) => ((b.confidence ?? 0) > (a.confidence ?? 0) ? b : a));
+
+  /**
+   * The threshold is absolute, with no allowance for having had fewer reads to work with.
+   *
+   * It used to fall back to `Math.min(PLATE_MIN_AGREEMENT, valid.length)`, so one successful
+   * read out of one attempt was accepted — reasoning that a null elsewhere is not evidence
+   * against the frame that could read it. That reasoning was wrong in the way that matters:
+   * it made the single most dangerous case, exactly one read, the case with no corroboration
+   * at all. A reading was reported from real footage and was wrong.
+   *
+   * A plate names a specific person's vehicle. One model reading one crop gets a character
+   * wrong often enough that an uncorroborated reading is not evidence, whatever else was or
+   * was not available. When only one crop existed, the honest output is "not verified", and
+   * the fix is more candidate crops rather than a lower bar.
+   */
+  if (winner.length < PLATE_MIN_AGREEMENT) {
+    return {
+      plate: null,
+      agreement: winner.length,
+      readIndex: null,
+      unverified: bestRead.plate ?? null,
+    };
+  }
+
   // Identity, not value: two reads of the same plate from different frames are equal by
   // content, and indexOf on a duplicate would name the wrong frame. `reads` holds the
   // original objects, so this finds the one actually chosen.
   const readIndex = reads.indexOf(bestRead);
-  return { plate: bestRead.plate, agreement: winner.length, readIndex: readIndex >= 0 ? readIndex : null };
+  return {
+    plate: bestRead.plate,
+    agreement: winner.length,
+    readIndex: readIndex >= 0 ? readIndex : null,
+    unverified: null,
+  };
 }
 
 /**
@@ -408,7 +452,7 @@ export async function readPlateFromFrames(
   // in sequence would add a full round trip per candidate to every report.
   const reads = await Promise.all(chosen.map((candidate) => visionService.readPlate(candidate.crop)));
 
-  const { plate, agreement, readIndex } = consensus(reads);
+  const { plate, agreement, readIndex, unverified } = consensus(reads);
 
   // `reads` and `chosen` are built by parallel maps over the same array, so index i of one
   // is the read of candidate i of the other.
@@ -417,6 +461,7 @@ export async function readPlateFromFrames(
   return {
     plate,
     agreement,
+    unverified,
     plateFrameIndex,
     ran: true,
     debug: {

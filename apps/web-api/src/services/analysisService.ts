@@ -122,6 +122,47 @@ const SUBJECT_PADDING = 0.2;
 const visionService = new VisionService();
 
 /**
+ * Which rules were broken, from the facts the models supplied.
+ *
+ * Pulled out as a pure function because this is the only place in the codebase that
+ * accuses somebody of an offence, and it got it wrong: a parked motorcycle was reported as
+ * a no-helmet violation because nothing checked whether anyone was riding it. Inline in
+ * `analyzeFrames` it could only be exercised by a full run with real frames and a live
+ * model, which is why the gap survived. Here it is testable in isolation.
+ *
+ * Every condition is a reason to withhold an accusation rather than to make one. The
+ * asymmetry is deliberate: a missed violation costs a report, a false one names an innocent
+ * vehicle.
+ */
+export function decideViolation(facts: {
+  /** False when the vision model was unreachable or unparseable. */
+  visionOk: boolean;
+  /** What the model itself said about the helmet rule. */
+  modelSaidViolation: boolean;
+  /** Riders counted, or null when nothing counted them. Null is not zero. */
+  personCount: number | null;
+  maxRiders: number;
+  /** True only when the model positively identified the vehicle as parked. */
+  parked: boolean;
+}): { reasons: string[]; noHelmet: boolean; overloaded: boolean; someoneRiding: boolean } {
+  // Null means uncounted. Treating it as a rider would accuse on no evidence; treating it
+  // as zero would clear a real violation. It does neither — it blocks the accusation only.
+  const someoneRiding = facts.personCount !== null && facts.personCount > 0;
+
+  const rideable = facts.visionOk && someoneRiding && !facts.parked;
+
+  const noHelmet = rideable && facts.modelSaidViolation;
+  const overloaded =
+    rideable && facts.personCount !== null && facts.personCount > facts.maxRiders;
+
+  const reasons: string[] = [];
+  if (noHelmet) reasons.push('no-helmet');
+  if (overloaded) reasons.push('overloaded');
+
+  return { reasons, noHelmet, overloaded, someoneRiding };
+}
+
+/**
  * Evenly spaced pick across a list, always including the first and last entry.
  *
  * Taking the first N would bunch every sample into the opening moment of the clip, which
@@ -341,21 +382,55 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
   // Only trust a count that came back from a model that actually answered. Everything else
   // stays null, which the client renders as "not checked" rather than as a cleared clip.
   const personCount = visionResult.ok ? visionResult.personCount ?? null : null;
-  const overloaded = personCount !== null && personCount > MAX_RIDERS;
+
+  /**
+   * The vehicle was positively identified as parked or unattended.
+   *
+   * Only `true` counts. An undefined answer means the model did not or could not say, and
+   * treating that as parked would silently clear real violations — the opposite failure to
+   * the one this fixes.
+   */
+  const definitelyParked = visionResult.parked === true;
+
+  // Both rules need somebody actually riding. Three people on a parked bike is not an
+  // offence any more than a bare head beside one is. See decideViolation.
+  const { reasons: violationReasons, noHelmet, overloaded, someoneRiding } = decideViolation({
+    visionOk: visionResult.ok,
+    modelSaidViolation: visionResult.violation ?? false,
+    personCount,
+    maxRiders: MAX_RIDERS,
+    parked: definitelyParked,
+  });
 
   // Same rule as the count: a plate is only worth reporting if a model that answered gave
   // it. Anything else is null, which the client shows as "not readable".
   const combinedCallPlate = visionResult.ok ? visionResult.plate ?? null : null;
 
-  // The dedicated stage wins when it produced a plate, because its reading came off a crop
-  // of the plate itself, corroborated across frames. The combined call stays as a fallback
-  // rather than being removed: it costs nothing extra (it is the same request that answers
-  // the helmet question) and it still covers the cases the detector misses — an angled or
-  // partly occluded plate a human eye picks out of the wider shot.
-  const plate = plateStage.plate ?? combinedCallPlate;
+  /**
+   * Corroboration, not preference, decides whether a plate is reported.
+   *
+   * The combined call used to be a straight fallback: if the dedicated stage declined, its
+   * reading was reported instead. That quietly bypassed the whole point of the stage. The
+   * combined call is ONE read of a whole frame downscaled to VISION_FRAME_MAX_PX, with no
+   * second opinion anywhere — precisely the uncorroborated guess every other rule here
+   * refuses. It produced a wrong plate on real footage, reported with `agreement=0`.
+   *
+   * Now it only contributes by agreeing. Compared without separators, because the same
+   * plate comes back as "MH 12 AB 1234" and "MH12AB1234" depending on the image, and those
+   * are the same vehicle.
+   */
+  const bare = (value: string | null) => value?.replace(/[^A-Z0-9]/g, '') ?? null;
+  const combinedAgreesWithStage =
+    combinedCallPlate !== null
+    && plateStage.unverified != null
+    && bare(combinedCallPlate) === bare(plateStage.unverified);
+
+  const plate = plateStage.plate
+    ?? (combinedAgreesWithStage ? combinedCallPlate : null);
+
   const plateSource: ContentAnalysis['plateSource'] = plateStage.plate
     ? 'plate-stage'
-    : combinedCallPlate
+    : combinedAgreesWithStage
       ? 'combined-call'
       : 'none';
 
@@ -365,17 +440,16 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
   const plateFrameIndex = plateSource === 'plate-stage' ? plateStage.plateFrameIndex : null;
 
   // A reading was offered and refused somewhere, and nothing survived to show. True if
-  // either stage threw one away, since both apply the same parsePlate guard.
+  // either stage threw one away, since both apply the same parsePlate guard — and now also
+  // when a reading was legible but uncorroborated, which is a refusal too.
   const plateStageRejected = Array.isArray(plateStage.debug?.reads)
     && (plateStage.debug.reads as Array<{ rejected?: string }>).some((read) => read.rejected);
+  const plateUncorroborated =
+    plateStage.unverified != null || (combinedCallPlate !== null && !combinedAgreesWithStage);
   const plateDiscarded =
-    plate === null && (Boolean(visionResult.debug?.plateRejected) || plateStageRejected);
+    plate === null
+    && (Boolean(visionResult.debug?.plateRejected) || plateStageRejected || plateUncorroborated);
 
-  const noHelmet = visionResult.ok && (visionResult.violation ?? false);
-
-  const violationReasons: string[] = [];
-  if (noHelmet) violationReasons.push('no-helmet');
-  if (overloaded) violationReasons.push('overloaded');
 
   // Logged because none of this reaches the app, and "Not readable" on the phone has
   // several very different causes: no plate offered, one offered and rejected as a guess,
@@ -423,6 +497,24 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
         ...visionDebug,
         personCountFromVision: visionResult.personCount ?? null,
         plateFromVision: visionResult.plate ?? null,
+        parkedFromVision: visionResult.parked ?? null,
+      },
+      /**
+       * Why the verdict came out as it did, as separate inputs rather than one boolean.
+       *
+       * Without this, a suppressed violation is indistinguishable from one that was never
+       * detected — and the two mean opposite things about whether the pipeline is working.
+       */
+      verdict: {
+        someoneRiding,
+        definitelyParked,
+        // True when the model did call it a violation and a guard overrode that.
+        suppressedByGuard: Boolean(visionResult.violation) && !noHelmet,
+        plateUncorroborated,
+        // The reading that existed but was not corroborated, kept here and out of `plate`.
+        plateStageUnverified: plateStage.unverified ?? null,
+        combinedCallPlate,
+        combinedAgreesWithStage,
       },
       // The plate stage's own diagnostics. `plateWidthPx` on each candidate is the first
       // thing to read when a plate comes back null: it separates "the capture never had

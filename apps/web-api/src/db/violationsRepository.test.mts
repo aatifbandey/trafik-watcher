@@ -13,6 +13,7 @@ import {
   recordViolation,
 } from './violationsRepository.js';
 import { consensus } from '../services/plateReaderService.js';
+import { decideViolation } from '../services/analysisService.js';
 import { databaseConfigured, sslOption } from './pool.js';
 import type { ContentAnalysis } from '../services/analysisService.js';
 
@@ -118,27 +119,37 @@ const read = (plate: string | null, confidence = 0.9, ok = true) =>
 
 check('two agree -> index of higher confidence',
   consensus([read('AB 123', 0.7), read('AB 123', 0.95)]),
-  { plate: 'AB 123', agreement: 2, readIndex: 1 });
+  { plate: 'AB 123', agreement: 2, readIndex: 1, unverified: null });
 check('separator variants are the same plate',
   consensus([read('AB123', 0.6), read('AB 123', 0.99)]),
-  { plate: 'AB 123', agreement: 2, readIndex: 1 });
-check('single read is accepted when it is all there is',
+  { plate: 'AB 123', agreement: 2, readIndex: 1, unverified: null });
+
+// Changed deliberately, after a wrong plate reached a report. A single read used to be
+// accepted when it was the only one available, which made the least corroborated case the
+// one with no corroboration requirement. It is now surfaced as `unverified` and withheld
+// from `plate`.
+check('a single read is NOT accepted, only surfaced as unverified',
   consensus([read('AB 123', 0.8)]),
-  { plate: 'AB 123', agreement: 1, readIndex: 0 });
+  { plate: null, agreement: 1, readIndex: null, unverified: 'AB 123' });
+check('a null elsewhere does not rescue a lone read',
+  consensus([read(null, 0, false), read('AB 123', 0.8)]),
+  { plate: null, agreement: 1, readIndex: null, unverified: 'AB 123' });
+
 // The guard that matters: one character apart is two different vehicles.
-check('disagreement refused, no index',
+check('disagreement refused, best offered as unverified',
   consensus([read('AB 123', 0.9), read('AB 124', 0.9), read('AB 125', 0.9)]),
-  { plate: null, agreement: 1, readIndex: null });
+  { plate: null, agreement: 1, readIndex: null, unverified: 'AB 123' });
+// Two of three agreeing is enough; the odd one out does not veto.
+check('majority of three is accepted',
+  consensus([read('AB 123', 0.8), read('AB 124', 0.9), read('AB 123', 0.95)]),
+  { plate: 'AB 123', agreement: 2, readIndex: 2, unverified: null });
 check('no valid reads',
   consensus([read(null, 0, false), read(null, 0, false)]),
-  { plate: null, agreement: 0, readIndex: null });
-check('nulls do not count against the frame that read it',
-  consensus([read(null, 0, false), read('AB 123', 0.8)]),
-  { plate: 'AB 123', agreement: 1, readIndex: 1 });
+  { plate: null, agreement: 0, readIndex: null, unverified: null });
 // Identical confidence on identical plates: reduce keeps the first, so index 0.
 check('tie on confidence resolves to the first',
   consensus([read('AB 123', 0.9), read('AB 123', 0.9)]),
-  { plate: 'AB 123', agreement: 2, readIndex: 0 });
+  { plate: 'AB 123', agreement: 2, readIndex: 0, unverified: null });
 
 // ---------------------------------------------------------------- safety
 // The property the whole storage design rests on: a missing database, or a garbage payload
@@ -163,6 +174,43 @@ if (databaseConfigured()) {
   });
   check('hostile clientMeta returns null rather than throwing', hostile, null);
 }
+
+// The only place this codebase accuses anyone of an offence, and the place it got it wrong:
+// a parked motorcycle was reported for no-helmet because nothing asked whether anyone was
+// riding it. Every case below is an accusation that must NOT be made.
+console.log('\ndecideViolation (false accusations are the failure that matters)');
+const facts = (over: Partial<Parameters<typeof decideViolation>[0]> = {}) =>
+  decideViolation({
+    visionOk: true, modelSaidViolation: true, personCount: 1, maxRiders: 2, parked: false,
+    ...over,
+  });
+
+check('a rider with no helmet is a violation', facts().reasons, ['no-helmet']);
+// The reported bug, in one line.
+check('a PARKED bike is never a no-helmet violation',
+  facts({ parked: true }).reasons, []);
+check('nobody riding is never a violation, whatever the model said',
+  facts({ personCount: 0 }).reasons, []);
+check('an uncounted rider is not an accusation either',
+  facts({ personCount: null }).reasons, []);
+check('an unreachable model accuses nobody',
+  facts({ visionOk: false }).reasons, []);
+check('the model declining to call it a violation is respected',
+  facts({ modelSaidViolation: false }).reasons, []);
+
+check('three on a bike is overloaded', facts({ personCount: 3 }).reasons,
+  ['no-helmet', 'overloaded']);
+check('three on a PARKED bike is not overloaded',
+  facts({ personCount: 3, parked: true }).reasons, []);
+check('overloaded alone, helmets on',
+  facts({ personCount: 3, modelSaidViolation: false }).reasons, ['overloaded']);
+check('exactly at the limit is not overloaded',
+  facts({ personCount: 2, modelSaidViolation: false }).reasons, []);
+check('an uncounted rider cannot be overloaded',
+  facts({ personCount: null, modelSaidViolation: false }).reasons, []);
+// maxRiders is jurisdictional, so the threshold must come from the argument, not a constant.
+check('a limit of 1 makes two riders overloaded',
+  facts({ personCount: 2, maxRiders: 1, modelSaidViolation: false }).reasons, ['overloaded']);
 
 // The connection string must govern TLS, not this code. Passing an `ssl` object would
 // silently override whatever sslmode the URL asked for — which is how a connection carrying

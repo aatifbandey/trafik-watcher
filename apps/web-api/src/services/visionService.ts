@@ -16,10 +16,25 @@ export type VisionProviderResult = {
    */
   personCount?: number;
   /**
+   * The vehicle is clearly stationary and not in use — on its stand, unattended, or parked.
+   *
+   * Undefined when the model was not reached. A helmet is only required of someone riding,
+   * so a parked machine cannot be a no-helmet violation however many bare heads stand near
+   * it. Measured need: a parked motorcycle was reported as a no-helmet violation because
+   * nothing in the pipeline asked this question.
+   *
+   * Deliberately asked as "parked" rather than "stationary": a rider waiting at a signal is
+   * stationary and still committing the offence.
+   */
+  parked?: boolean;
+  /**
    * The two-wheeler's licence plate as read off the frames, or null when it could not be
    * read cleanly. Never a partial or inferred plate: a single wrong character names a
    * different vehicle, so an unreadable plate must stay unreadable rather than become a
    * plausible guess.
+   *
+   * NOTE: this is one uncorroborated read of a downscaled whole frame. The caller must not
+   * report it as the vehicle's plate on its own — see `analysisService`.
    */
   plate?: string | null;
   confidence?: number;
@@ -73,9 +88,13 @@ const PROMPT = 'These are sample frames from a video clip that a local YOLO mode
   + 'single two-wheeler, and what the vehicle\'s licence plate reads. '
   + 'Respond with JSON only (no markdown, no commentary), matching exactly this '
   + 'shape: {"human": boolean, "ridingVehicle": boolean, "helmet": boolean, "personCount": integer, '
-  + '"plate": string or null, "violation": boolean, "confidence": number between 0 and 1, '
-  + '"analysis": string}. '
+  + '"parked": boolean, "plate": string or null, "violation": boolean, '
+  + '"confidence": number between 0 and 1, "analysis": string}. '
   + '"helmet" is true only if every rider you can see is wearing one. '
+  + '"parked" is true only when the two-wheeler is clearly stationary and not in use — '
+  + 'standing on its stand, unattended, or parked at the roadside with nobody riding it. '
+  + 'A vehicle waiting in traffic or stopped at a signal with a rider sitting on it is NOT '
+  + 'parked; it is in use. Set it false if you cannot tell. '
   + '"personCount" is the largest number of people you can see on one two-wheeler in any single frame '
   + '— count the same riders once, not once per frame, and do not count pedestrians or people on other '
   + 'vehicles. Use 0 if no two-wheeler is present. '
@@ -91,9 +110,11 @@ const PROMPT = 'These are sample frames from a video clip that a local YOLO mode
   + 'for the field, and setting the field to null while describing the plate in prose gives a reader '
   + 'the worst of both. If you are unsure, put the uncertainty in "analysis" and still fill in the '
   + 'field; null means you genuinely could not read it. '
-  + '"violation" is true when a rider is clearly on a vehicle without a helmet. Overloading is judged '
-  + 'from personCount by the caller, so do not factor it into "violation" yourself, and never let the '
-  + 'plate affect it. '
+  + '"violation" is true only when there is at least one person actually riding the vehicle AND '
+  + 'that rider is not wearing a helmet. A parked or unattended vehicle is never a violation, no '
+  + 'matter who is standing near it: a helmet is only required of someone riding. If personCount is '
+  + '0, or "parked" is true, then "violation" must be false. Overloading is judged from personCount '
+  + 'by the caller, so do not factor it into "violation" yourself, and never let the plate affect it. '
   + 'In "analysis", say how many riders you counted and how sure you are of that count, and if you '
   + 'read a plate, say which frame it was legible in and how confident you are of the reading.';
 
@@ -271,6 +292,10 @@ export class VisionService {
       helmet: Boolean(parsed.helmet ?? false),
       violation: Boolean(parsed.violation ?? false),
       personCount,
+      // Left undefined unless the model actually answered, so a model that omits the field
+      // is treated as "unknown" rather than as "not parked" — the caller only suppresses a
+      // violation on a positive `true`.
+      parked: typeof parsed.parked === 'boolean' ? parsed.parked : undefined,
       plate,
       confidence: Number(parsed.confidence ?? 0),
       analysis: String(parsed.analysis ?? 'Vision API returned a JSON answer.'),
