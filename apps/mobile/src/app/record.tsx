@@ -383,7 +383,26 @@ export default function RecordScreen() {
           style={StyleSheet.absoluteFill}
           facing="back"
           mode="video"
-          videoQuality="720p"
+          /*
+           * The single most important number in this app.
+           *
+           * It was "720p", and every stored report confirmed the cost: frames arrived
+           * 720x1280, so a licence plate 6% of the frame's width was 47 pixels across and
+           * the reader answered "too blurred to read any characters" — which at that size
+           * is indistinguishable from "too few pixels to be any sharper".
+           *
+           * Asking for the top tier rather than a specific one because the docs say "If
+           * the chosen quality is not available for a device, the highest available is
+           * chosen" — and because these tiers are documented as `Android only` for 16:9,
+           * so what iOS does with them is not promised. The honest way to find out is to
+           * ask for the most and read `debug.yolo.frameSizes` on the next report.
+           *
+           * This costs upload bytes, not model tokens: the vision call downscales to
+           * VISION_FRAME_MAX_PX either way, while the plate stage crops at native
+           * resolution — so the extra pixels land exactly where they are needed and
+           * nowhere else. The server's per-frame cap was raised to match.
+           */
+          videoQuality="2160p"
           // 0..1, a fraction of the SELECTED lens's maximum zoom — not a magnification
           // factor, and not spanning the whole camera system when a lens is pinned below.
           zoom={zoom}

@@ -27,9 +27,18 @@ const FRAME_SAMPLE_COUNT = 5;
 
 // The mobile app extracts frames on-device and posts them directly, so these caps
 // cover a handful of phone-camera JPEGs rather than a whole video file.
+//
+// Raised from 2 MB / 12 MB when the client went from 720p capture to the highest tier the
+// device offers. At 720x1280 a frame was a few hundred kilobytes; at 4K it is several
+// megabytes, and the old per-frame cap would have rejected every upload with a 413 —
+// turning a resolution improvement into a total outage.
+//
+// The ceiling on the total is Cloud Run's own request body limit, which is 32 MiB. 24 MB
+// leaves room for the multipart overhead and the `meta` part without going near it. Eight
+// frames is what a 30s clip samples, so this allows about 3 MB per frame at the worst case.
 const MAX_FRAMES = 12;
-const MAX_FRAME_BYTES = 2 * 1024 * 1024;
-const MAX_FRAMES_TOTAL_BYTES = 12 * 1024 * 1024;
+const MAX_FRAME_BYTES = 8 * 1024 * 1024;
+const MAX_FRAMES_TOTAL_BYTES = 24 * 1024 * 1024;
 
 const API_KEY = process.env.API_KEY ?? '';
 
@@ -299,11 +308,11 @@ app.post('/frames', async (ctx) => {
   }
 
   if (candidates.some((frame) => frame.size > MAX_FRAME_BYTES)) {
-    return ctx.json({ message: 'A frame is larger than the 2 MB per-frame limit.' }, 413);
+    return ctx.json({ message: `A frame is larger than the ${Math.round(MAX_FRAME_BYTES / 1024 / 1024)} MB per-frame limit.` }, 413);
   }
 
   if (totalBytes > MAX_FRAMES_TOTAL_BYTES) {
-    return ctx.json({ message: 'Frames exceed the 12 MB combined upload limit.' }, 413);
+    return ctx.json({ message: `Frames exceed the ${Math.round(MAX_FRAMES_TOTAL_BYTES / 1024 / 1024)} MB combined upload limit.` }, 413);
   }
 
   const frames = await Promise.all(

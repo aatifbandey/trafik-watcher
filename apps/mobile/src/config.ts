@@ -49,8 +49,21 @@ export const AUTO_ZOOM_DIGITAL = 0.1;
  */
 export const AUTO_ZOOM_WITH_TELEPHOTO = 0;
 
-/** The API rejects a request carrying more than this many frames. */
-export const MAX_FRAMES = 12;
+/**
+ * Most frames one clip may upload.
+ *
+ * Lowered from 12 when capture went from 720p to the device's top tier. The binding
+ * constraint is the request as a whole: the API caps a batch at 24 MB, under Cloud Run's
+ * own 32 MiB request limit, and a 4K frame is several megabytes rather than a few hundred
+ * kilobytes. Eight is also what a 30s clip samples anyway, so this costs nothing in
+ * practice and removes a tail where a long clip would have been rejected outright.
+ *
+ * If uploads start failing with "Frames exceed the N MB combined upload limit", the cheap
+ * fix is lowering FRAME_QUALITY rather than this: a 4K frame at 0.7 still carries far more
+ * plate detail than a 720p frame at 0.85, because JPEG artefacts matter much less when the
+ * glyphs span 150 pixels than when they span 47.
+ */
+export const MAX_FRAMES = 8;
 
 /** Below this, frames from a short clip are near-duplicates of each other. */
 export const MIN_FRAMES = 3;
