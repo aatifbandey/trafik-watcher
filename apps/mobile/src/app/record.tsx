@@ -4,40 +4,54 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { GestureDetector, usePinchGesture } from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { AUTO_ZOOM_DIGITAL, MAX_CLIP_MS, MIN_CLIP_MS } from '../config';
+import {
+  AUTO_ZOOM_DIGITAL,
+  AUTO_ZOOM_WITH_TELEPHOTO,
+  MAX_CLIP_MS,
+  MIN_CLIP_MS,
+} from '../config';
 import { colors, radius, spacing } from '../theme';
 
 const TICK_MS = 100;
 
 /**
- * Why this screen does not pin a specific lens.
+ * The iOS `deviceType` for the telephoto lens.
  *
- * It used to select the telephoto (`AVCaptureDeviceTypeBuiltInTelephotoCamera`) through
- * `selectedLens`, reasoning that optical magnification resolves detail a digital crop can
- * only enlarge — true, and exactly what a number plate needs. It was still the wrong
- * trade, for two reasons that only show up in use.
+ * Switching to it is the one form of "zoom" here that actually resolves more detail
+ * instead of enlarging a crop, which is exactly what a number plate needs. There is no
+ * Android equivalent — `selectedLens` and `getAvailableLensesAsync` are both iOS-only — so
+ * Android falls back to digital zoom.
  *
- * First, `zoom` is a fraction of the *selected* lens's range, so pinning the telephoto put
- * the camera at that lens's native field of view with `zoom` already at its minimum. There
- * is no way to widen from there: zoom cannot go below 0, and the frame was stuck narrow.
- * A rider drifting out of shot could not be recovered, and a clip with no rider in it is
- * gated out by YOLO and yields no report at all.
+ * This was briefly removed in favour of digital zoom from the default camera, to make the
+ * frame widenable. Real footage settled it: the image was visibly worse at the same
+ * apparent framing, because a digital crop enlarges pixels the telephoto would have
+ * resolved. The optics win, and the cost is accepted below.
  *
- * Second, the obvious repair — a control that switches back to a wider lens — is not safe
- * here. Recording starts moments after this screen opens, so such a control would be live
- * during the recording, and expo-camera documents nothing about changing `selectedLens`
- * mid-recording. What it *does* document, under `recordAsync`, is that "Flipping camera
- * during a recording results in stopping it". A lens switch is also a capture-device
- * change, so the likely cost of an accidental tap is the whole clip.
+ * KNOWN LIMITATION, deliberately accepted: `zoom` is a fraction of the *selected* lens's
+ * range, so sitting on the telephoto at `AUTO_ZOOM_WITH_TELEPHOTO = 0` means the frame
+ * cannot be widened — the `−` button is correctly disabled, because there is nothing below
+ * this lens's own field of view.
  *
- * So `selectedLens` is left unset, which the docs define as using "the default camera for
- * the current position". On iPhones that default is generally a virtual multi-camera
- * device, and the system is then free to engage the telephoto itself as zoom increases —
- * meaning optical magnification is not necessarily given up, merely no longer forced.
- * That behaviour is an iOS platform detail rather than anything expo-camera promises, so it
- * is not relied on: the available lenses travel with each clip (see `lensRef`) so the
- * question can be answered from real reports instead of assumed.
+ * The repair is NOT a button that switches back to a wider lens. Recording begins moments
+ * after this screen opens, so such a control would be live during the recording, and while
+ * expo-camera documents nothing about changing `selectedLens` mid-recording, it does say
+ * under `recordAsync` that "Flipping camera during a recording results in stopping it".
+ * A lens switch is also a capture-device change, so a stray tap would likely cost the whole
+ * clip. The fix, if the narrow frame proves a problem in use, is a framing window *before*
+ * `recordAsync` is called, where lens choice is safe.
  */
+const TELEPHOTO_DEVICE_TYPE = 'AVCaptureDeviceTypeBuiltInTelephotoCamera';
+
+/**
+ * How long to wait for the preview to come back after switching lenses before giving up
+ * and recording anyway.
+ *
+ * A bound, not a delay: the wait ends as soon as `onCameraReady` fires again. Starting
+ * `recordAsync` while the capture session is still reconfiguring is the failure this
+ * avoids, and never starting at all because the callback did not re-fire would be worse
+ * than a slightly early start.
+ */
+const LENS_SETTLE_TIMEOUT_MS = 1200;
 
 /**
  * Pause between setting the zoom and starting the recording.
@@ -83,18 +97,27 @@ export default function RecordScreen() {
   // recordAsync must be fired exactly once per mount: the preview becoming ready can
   // notify more than once, and a second call while recording throws.
   const hasStartedRef = useRef(false);
-  // Separate one-shot guard for the zoom setup, because onCameraReady can fire more than
-  // once and the framing must not be reapplied under the operator mid-recording.
+  // Separate one-shot guard for the zoom/lens setup. It cannot share hasStartedRef,
+  // because selecting a lens makes the preview reconfigure and fire onCameraReady a
+  // second time — which must not restart the setup it was triggered by.
   const hasPreparedRef = useRef(false);
+  // Resolvers waiting for the *next* onCameraReady, used to tell when a lens switch has
+  // finished reconfiguring the capture session.
+  const readyWaitersRef = useRef<(() => void)[]>([]);
 
   const [isReady, setIsReady] = useState(false);
+  // iOS-only. Left undefined on Android and on iPhones with no telephoto lens, which makes
+  // expo-camera keep the default camera for the current position.
+  const [selectedLens, setSelectedLens] = useState<string | undefined>(undefined);
   /**
-   * What the hardware offers, recorded rather than acted on.
+   * Which lens was used, and what else the hardware offered.
    *
-   * Travels with the clip so a report can be read against the camera that took it: whether
-   * this phone even has a telephoto, and so whether a narrow `plateWidthPx` means the
-   * optics were the limit or the framing was. Diagnostics only — nothing here selects a
-   * lens, for the reasons at the top of this file.
+   * Mirrored in a ref so startRecording's closure can read it — that closure is built
+   * before the lens is chosen, so a state value would always read as undefined.
+   *
+   * Carries the available lenses too, not just the chosen one, because that is what
+   * separates "this phone has no telephoto, so the optics were the limit" from "it had one
+   * and the framing was still wrong" when `plateWidthPx` comes back small.
    */
   const lensRef = useRef<string | undefined>(undefined);
   // What auto-zoom did, shown on screen so a misframed clip can be explained afterwards.
@@ -192,47 +215,83 @@ export default function RecordScreen() {
     }
   }, [permission, requestPermission]);
 
-  /** Marks the preview live. Can fire more than once per mount. */
+  /**
+   * Marks the preview live and releases anything waiting on a reconfiguration.
+   *
+   * Fires more than once per mount: selecting a lens tears the capture session down and
+   * builds it again, and this is the only signal expo-camera gives that it came back.
+   */
   const handleCameraReady = useCallback(() => {
     setIsReady(true);
+    const waiters = readyWaitersRef.current;
+    readyWaitersRef.current = [];
+    waiters.forEach((resolve) => resolve());
+  }, []);
+
+  /** Resolves on the next `onCameraReady`, or after `timeoutMs`, whichever comes first. */
+  const waitForCameraReady = useCallback((timeoutMs: number) => {
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, timeoutMs);
+      readyWaitersRef.current.push(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
   }, []);
 
   /**
-   * Frame, then record — in that order.
+   * Frame tightly, then record — in that order.
    *
    * The order is the whole point. This screen used to call `recordAsync` the instant the
    * preview was live, which meant the zoom could only ever be changed *during* a
    * recording, and expo-camera documents nothing about whether that takes effect. Doing
    * the framing first and accepting a short pre-roll sidesteps the question entirely.
    *
-   * The zoom set here is a starting point, not a floor: both +/- stay live throughout the
-   * recording, so the operator can widen when a rider starts to drift out of frame.
+   * Optical is preferred over digital wherever the hardware offers it: the telephoto lens
+   * resolves detail that a digital crop can only enlarge, and a plate is precisely the
+   * fine detail that distinction decides. Confirmed against real footage — see
+   * TELEPHOTO_DEVICE_TYPE.
    */
   const prepareAndStart = useCallback(async () => {
     if (hasPreparedRef.current) return;
     hasPreparedRef.current = true;
 
-    // Recorded for the report, never acted on — see lensRef. Wrapped because a device that
-    // cannot list its lenses still records perfectly well, and a failure here is not worth
-    // showing at the roadside.
+    let digitalZoom = AUTO_ZOOM_DIGITAL;
+    let note = `Auto-zoom ${Math.round(AUTO_ZOOM_DIGITAL * 100)}%`;
+
+    // Both the lens query and the selectedLens prop are iOS-only; on Android this block
+    // is skipped and the digital fallback above stands.
     if (Platform.OS === 'ios') {
       try {
         const lenses: LensInfo[] = (await cameraRef.current?.getAvailableLensesAsync()) ?? [];
-        if (lenses.length > 0) {
-          lensRef.current = `default; available: ${lenses.map((l) => l.localizedName).join(', ')}`;
+        const available = lenses.map((lens) => lens.localizedName).join(', ');
+        const telephoto = lenses.find((lens) => lens.deviceType === TELEPHOTO_DEVICE_TYPE);
+
+        if (telephoto) {
+          setSelectedLens(telephoto.deviceType);
+          digitalZoom = AUTO_ZOOM_WITH_TELEPHOTO;
+          note = telephoto.localizedName;
+          lensRef.current = `${telephoto.localizedName}; available: ${available}`;
+          await waitForCameraReady(LENS_SETTLE_TIMEOUT_MS);
+        } else if (available) {
+          // No telephoto to switch to, so the digital fallback stands — but record what the
+          // phone does have, since that is what explains a small plateWidthPx.
+          lensRef.current = `default; available: ${available}`;
         }
       } catch {
-        // Leaves lensRef undefined, which reads as "not reported" rather than "none".
+        // A device that cannot list its lenses still records perfectly well on the default
+        // one. Falling through to digital zoom is the right outcome, not an error worth
+        // showing at the roadside.
       }
     }
 
-    applyZoom(AUTO_ZOOM_DIGITAL);
-    setAutoZoomNote(`Auto-zoom ${Math.round(AUTO_ZOOM_DIGITAL * 100)}% · adjust with +/−`);
+    applyZoom(digitalZoom);
+    setAutoZoomNote(note);
 
     await new Promise((resolve) => setTimeout(resolve, ZOOM_SETTLE_MS));
 
     void startRecording();
-  }, [applyZoom, startRecording]);
+  }, [applyZoom, startRecording, waitForCameraReady]);
 
   // Begin as soon as the preview is live — the user already committed by tapping
   // "Report Violation", so a second tap to start would only lose footage.
@@ -325,10 +384,13 @@ export default function RecordScreen() {
           facing="back"
           mode="video"
           videoQuality="720p"
-          // 0..1, a fraction of this device's maximum zoom — not a magnification factor.
+          // 0..1, a fraction of the SELECTED lens's maximum zoom — not a magnification
+          // factor, and not spanning the whole camera system when a lens is pinned below.
           zoom={zoom}
-          // `selectedLens` is deliberately not set, so the default camera for this position
-          // is used and `zoom` spans its whole range. See the note at the top of this file.
+          // iOS-only, and undefined until the telephoto lens is found and chosen. An
+          // unrecognised or absent value makes expo-camera fall back to the default
+          // camera for this position, so there is no bad state to guard against.
+          selectedLens={selectedLens}
           // Audio is never analysed, so recording silently avoids asking for the microphone.
           mute
           onCameraReady={handleCameraReady}
@@ -343,9 +405,11 @@ export default function RecordScreen() {
           </View>
 
           {/*
-            Says what the framing started at, and that it can be changed. Worth the pixels
-            because the screen opens already zoomed in, which without a note reads as the
-            camera's natural field of view rather than a choice the operator can undo.
+            Says which of the two mechanisms actually fired — the lens's own name when the
+            telephoto was selected, the digital percentage otherwise. Worth the pixels
+            because the two look identical through the viewfinder but behave differently:
+            only one of them is resolving real detail, and only one of them leaves the
+            frame widenable.
           */}
           {autoZoomNote && (
             <View style={styles.lensPill}>
@@ -367,28 +431,33 @@ export default function RecordScreen() {
             onPress={() => applyZoom(zoomRef.current + ZOOM_STEP)}
           />
           {/*
-            Tapping the readout jumps straight to the widest frame. The fast path that
+            Tapping the readout drops straight to this lens's minimum. The fast path that
             matters: a rider leaving the shot is a problem measured in a second or two, and
             three taps of the minus button is slower than the rider.
+
+            Labelled "min", never "widest". When the telephoto is pinned, zoom 0 is that
+            lens's own field of view and still narrower than the camera system can go —
+            calling it the widest view would be false.
           */}
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={`Zoom is ${zoomPercent} percent of maximum. Tap for the widest view.`}
+            accessibilityLabel={`Zoom is ${zoomPercent} percent of this lens's maximum. Tap for its minimum.`}
             disabled={zoom === 0}
             onPress={() => applyZoom(0)}
             style={styles.zoomReadout}
           >
             <Text style={styles.zoomReadoutLabel}>ZOOM</Text>
-            {/* Percent of the device maximum, because that is the only honest unit the
-                camera gives us — see PINCH_RANGE_PER_SCALE. */}
+            {/* Percent of the selected lens's maximum, because that is the only honest unit
+                the camera gives us — see PINCH_RANGE_PER_SCALE. */}
             <Text style={styles.zoomReadoutValue}>{zoomPercent}%</Text>
-            <Text style={styles.zoomReadoutHint}>{zoom === 0 ? 'widest' : 'tap = wide'}</Text>
+            <Text style={styles.zoomReadoutHint}>{zoom === 0 ? 'min' : 'tap = min'}</Text>
           </Pressable>
           <ZoomButton
             label="−"
             accessibilityLabel="Zoom out"
-            // Reachable from the auto-zoom starting point, which is the whole reason the
-            // telephoto lens is no longer pinned: there it sat at 0 with nowhere to go.
+            // Correctly dead at 0: there is nothing below the selected lens's own field of
+            // view, and when the telephoto is pinned that is where auto-zoom starts. See
+            // the KNOWN LIMITATION note on TELEPHOTO_DEVICE_TYPE.
             disabled={zoom <= 0}
             onPress={() => applyZoom(zoomRef.current - ZOOM_STEP)}
           />
@@ -400,8 +469,8 @@ export default function RecordScreen() {
 
         <View style={[styles.bottomBar, { paddingBottom: insets.bottom + spacing.lg }]}>
           <Text style={styles.hint}>
-            Keep the rider in frame — pinch, or +/− to zoom in and out. Recording stops on
-            its own after {MAX_CLIP_MS / 1000}s.
+            Keep the rider in frame — pinch or use +/− to zoom. Recording stops on its own
+            after {MAX_CLIP_MS / 1000}s.
           </Text>
           <Pressable
             accessibilityRole="button"

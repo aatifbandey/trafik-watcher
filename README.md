@@ -201,46 +201,55 @@ clip into `debug.clientMeta.zoom`, alongside `debug.clientMeta.lens`.
 Framing happens **before** `recordAsync`, not during it, with a short pre-roll — which is
 what makes the question of mid-recording zoom support moot rather than load-bearing.
 
-`AUTO_ZOOM_DIGITAL = 0.3` is applied as a **starting point, not a floor**: both +/− stay
-live throughout the recording, so the operator can widen as well as tighten. The on-screen
-pill says so, because a screen that opens already zoomed in otherwise reads as the camera's
-natural field of view rather than a choice that can be undone. Tapping the zoom readout
-jumps straight to the widest frame — a rider leaving the shot is a problem measured in a
-second or two, and three taps of `−` is slower than the rider.
+Two mechanisms, preferred in this order:
+
+1. **Telephoto lens (iOS).** `getAvailableLensesAsync()` is queried for
+   `AVCaptureDeviceTypeBuiltInTelephotoCamera`, and `selectedLens` switches to it if
+   present. This is true optical magnification: it *resolves* detail that digital zoom can
+   only enlarge, which is exactly the distinction a plate turns on. No digital zoom is
+   stacked on top (`AUTO_ZOOM_WITH_TELEPHOTO = 0`) — the goal is already met by better
+   means, and compounding it would only narrow the field of view further.
+2. **Digital zoom**, `AUTO_ZOOM_DIGITAL = 0.3`, on Android and on iPhones with no
+   telephoto. `selectedLens` and `getAvailableLensesAsync` are both iOS-only, so there is
+   no lens path on Android at all.
+
+Switching lenses tears down and rebuilds the capture session, so the code waits for
+`onCameraReady` to fire a *second* time before recording — bounded by a timeout, since
+nothing documents that it re-fires. Starting `recordAsync` mid-reconfiguration is the
+failure that wait exists to avoid.
+
+The on-screen pill names whichever fired — the lens's own `localizedName`, or the digital
+percentage. They look identical through the viewfinder and behave differently, so the
+distinction is worth the pixels. `debug.clientMeta.lens` carries the same thing plus the
+*available* lenses (`Back Telephoto Camera; available: …`), which is what separates "this
+phone has no telephoto, so the optics were the limit" from "it had one and the framing was
+still wrong" when `plateWidthPx` comes back small.
 
 **The trade to watch:** a tighter frame is easier to lose a moving rider out of. A clip
 with no rider in it is gated out by YOLO and produces *no report at all*, which is worse
-than a report with an unreadable plate. That is why the default is modest and why
+than a report with an unreadable plate. That is why the digital default is modest and why
 `AUTO_ZOOM_DIGITAL` lives in `config.ts` where it is easy to tune against real footage.
 
-### Why no lens is pinned
+### Known limitation: you cannot widen past the pinned lens
 
-An earlier version selected the telephoto lens through `selectedLens`, on the reasoning
-that optical magnification *resolves* detail a digital crop can only enlarge — true, and
-exactly the distinction a plate turns on. It was still the wrong trade, for two reasons
-that only appear in use:
+`zoom` is a fraction of the **selected** lens's range. With the telephoto pinned at
+`zoom: 0`, the frame sits at that lens's own field of view and the `−` button is correctly
+dead — there is nothing below it. The readout is therefore labelled **min**, never
+"widest": zoom 0 on the telephoto is still narrower than the camera system can go, and
+calling it the widest view would be false.
 
-- **`zoom` is a fraction of the *selected* lens's range.** Pinning the telephoto put the
-  camera at that lens's native field of view with `zoom` already at its minimum, and zoom
-  cannot go below 0. The frame was stuck narrow with the `−` button greyed out, so a rider
-  drifting out of shot could not be recovered — the exact failure the trade above warns
-  about.
-- **The obvious repair is unsafe here.** A control that switched back to a wider lens would
-  be live *during* the recording, since recording starts moments after the screen opens.
-  expo-camera documents nothing about changing `selectedLens` mid-recording, but it does
-  say, under `recordAsync`, that "Flipping camera during a recording results in stopping
-  it". A lens switch is also a capture-device change, so the likely cost of a stray tap is
-  the whole clip.
+This was tried the other way round and reverted. Dropping the telephoto for digital zoom
+from the default camera did make the frame widenable, but **real footage came back visibly
+worse** — same apparent framing, fewer real pixels on the plate, which is precisely the
+detail the plate stage exists to recover. The optics win.
 
-So `selectedLens` is left unset, which the docs define as using "the default camera for the
-current position". On iPhones that default is generally a virtual multi-camera device, and
-the system is then free to engage the telephoto itself as zoom rises — so optical
-magnification is not necessarily given up, merely no longer forced. That is an iOS platform
-behaviour rather than anything expo-camera promises, so it is not relied on: the available
-lenses travel with every clip in `debug.clientMeta.lens` (as
-`default; available: <localizedName>, …`) so the question can be settled from real reports.
-That field is also what tells you whether a narrow `plateWidthPx` means the optics were the
-limit or the framing was.
+The repair, if the narrow frame proves a problem in use, is **not** a button that switches
+back to a wider lens. Recording begins moments after the screen opens, so such a control
+would be live *during* the recording; expo-camera documents nothing about changing
+`selectedLens` mid-recording, but it does say under `recordAsync` that "Flipping camera
+during a recording results in stopping it". A lens switch is also a capture-device change,
+so a stray tap would likely cost the whole clip. The safe shape is a short **framing window
+before `recordAsync` is called**, where a lens choice costs nothing.
 
 Zoom is worth having here for a specific reason: YOLO letterboxes every frame to 640x640 and
 the vision model gets frames capped at `VISION_FRAME_MAX_PX`, so a vehicle that fills more
