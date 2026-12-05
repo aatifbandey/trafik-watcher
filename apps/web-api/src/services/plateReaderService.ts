@@ -89,6 +89,24 @@ const PLATE_CROP_PADDING = Number(process.env.PLATE_CROP_PADDING) || 0.6;
 const PLATE_DEBUG_CROPS = process.env.PLATE_DEBUG_CROPS !== '0';
 
 /**
+ * Contrast-normalise and sharpen the crop before reading it. OFF by default — set to `1`
+ * to enable.
+ *
+ * Off because it was measured against a real stored crop and made it visibly worse. The
+ * reasoning for turning it on was sound and the result still went the other way: a plate
+ * photograph is *already* maximum contrast, a bright white rectangle with dark characters,
+ * so `normalise` has no tonal range left to stretch. CLAHE then amplified the blur
+ * gradients into blotchy posterisation and the characters came out muddier than the
+ * original. Contrast tools cannot touch blur, and blur is what is actually wrong.
+ *
+ * Kept behind a flag rather than deleted because the test was one daylight crop. A plate
+ * in shadow, at night, or behind glare genuinely does have compressed range, and this is
+ * the right tool for that case. Compare before trusting it either way — the lesson is that
+ * enhancement is easy to believe in and should be looked at, not assumed.
+ */
+const PLATE_ENHANCE = process.env.PLATE_ENHANCE === '1';
+
+/**
  * How many independent reads must agree before a plate is reported.
  *
  * The single most useful guard in this stage. One model reading one frame gets a character
@@ -269,6 +287,34 @@ async function findPlateCrop(
   const native = await sharp(upright).extract(plateRegion).toBuffer();
   const sharpness = await sharpnessScore(native);
 
+  /**
+   * Non-generative enhancement, and the distinction is the whole point.
+   *
+   * Everything here redistributes information that is already in the pixels: it stretches
+   * contrast, equalises it locally, and sharpens edges. None of it invents detail.
+   *
+   * What is deliberately NOT used is generative super-resolution or AI deblurring —
+   * Real-ESRGAN, GFPGAN, SwinIR and the rest. Those do not recover the characters that were
+   * photographed; they synthesise plausible ones. On a face that is a pleasant touch. On a
+   * licence plate it manufactures evidence: a crisp, confident, wrong character, which is
+   * precisely the wrong-vehicle failure every other rule in this file exists to prevent,
+   * arriving in the one form that cannot be spotted downstream. A blurred plate that is
+   * refused costs a report; a sharpened invented one accuses somebody.
+   *
+   * `normalise` stretches the tonal range, which matters because a real plate photograph is
+   * typically a blown-out white rectangle with mid-grey characters — the full range is
+   * there, just compressed. `clahe` then equalises locally, so a plate half in shadow does
+   * not lose its darker half to the brighter one.
+   */
+  const enhanced = PLATE_ENHANCE
+    ? await sharp(native)
+      .normalise()
+      // Tile size is in pixels and these crops are small, so the window has to be small
+      // enough to be local without being smaller than a character stroke.
+      .clahe({ width: 16, height: 16, maxSlope: 3 })
+      .toBuffer()
+    : native;
+
   const plateWidthPx = plateBox[2] - plateBox[0];
 
   // Whichever limit binds first: the absolute pixel cap, or the enlargement factor. The
@@ -279,15 +325,22 @@ async function findPlateCrop(
     Math.max(1, Math.round(plateRegion.width * PLATE_CROP_MAX_SCALE)),
   );
 
-  const crop = await sharp(native)
+  const resized = sharp(enhanced)
     .resize(targetLongEdge, targetLongEdge, {
       fit: 'inside',
       kernel: 'lanczos3',
       // Enlarging up to the cap above is the point; see PLATE_CROP_MAX_PX.
       withoutEnlargement: false,
-    })
-    .jpeg({ quality: 92 })
-    .toBuffer();
+    });
+
+  // Sharpening comes after the resize, not before, because lanczos interpolation is itself
+  // a softening step — sharpening first would only have the blur reapplied on top. Kept
+  // mild: this restores edge definition the resampling cost, and is not an attempt to
+  // recover detail the lens never captured. Heavy sharpening would turn an ambiguous
+  // character into a confident wrong one, which is the failure mode that matters here.
+  if (PLATE_ENHANCE) resized.sharpen({ sigma: 1 });
+
+  const crop = await resized.jpeg({ quality: 95 }).toBuffer();
 
   return {
     frameIndex,
