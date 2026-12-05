@@ -196,6 +196,32 @@ button.ghost:hover:not(:disabled) { background: var(--surface-2); }
   font-family: var(--mono); font-size: 0.78rem; line-height: 1.45;
 }
 
+/* Collapsed by default: the parsed read-out above it is what anyone actually needs, and an
+   open wall of JSON buries it. */
+.raw { margin-top: 0.75rem; }
+.raw summary { cursor: pointer; font-size: 0.8rem; color: var(--text-muted);
+               padding: 0.3rem 0; }
+.raw pre { margin-top: 0.5rem; }
+
+/* The plate-width verdict. Colour carries the same meaning as the text, never alone. */
+.quality { border: 1px solid; border-radius: var(--radius); padding: 0.7rem 0.85rem;
+           margin-bottom: 0.85rem; }
+.quality-bad { background: var(--violation-bg); border-color: var(--violation); }
+.quality-ok { background: var(--unchecked-bg); border-color: var(--unchecked); }
+.quality-good { background: var(--clear-bg); border-color: var(--clear); }
+.quality-head { display: flex; align-items: baseline; gap: 0.6rem; flex-wrap: wrap; }
+.quality-number { font-size: 1.6rem; font-weight: 650; font-variant-numeric: tabular-nums;
+                  letter-spacing: -0.02em; }
+.quality-bad .quality-number, .quality-bad .quality-verdict { color: var(--violation); }
+.quality-ok .quality-number, .quality-ok .quality-verdict { color: var(--unchecked); }
+.quality-good .quality-number, .quality-good .quality-verdict { color: var(--clear); }
+.quality-verdict { font-weight: 600; }
+.quality-advice { margin: 0.3rem 0 0; font-size: 0.875rem; }
+
+.reads { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column;
+         gap: 0.25rem; font-size: 0.875rem; }
+.refused { color: var(--unchecked); }
+
 .more { width: 100%; margin-top: 0.75rem; padding: 0.6rem;
         background: transparent; border: 1px solid var(--border); color: var(--text); }
 .more:hover:not(:disabled) { background: var(--surface-2); }

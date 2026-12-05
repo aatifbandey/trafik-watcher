@@ -92,3 +92,105 @@ export function describeLocation(violation: Violation): string | null {
 export function formatConfidence(confidence: number | null): string {
   return confidence === null ? '—' : `${Math.round(confidence * 100)}%`;
 }
+
+/**
+ * The handful of numbers that decide where a plate fix belongs, pulled out of the raw
+ * `debug` blob.
+ *
+ * They are in there already, but nested four levels deep in a few hundred lines of JSON,
+ * which in practice means nobody reads them. Lifting them into named fields is the whole
+ * point: "the capture never had the detail" and "the detail was there and the read failed"
+ * need completely different fixes, and only these numbers tell them apart.
+ */
+export type CaptureQuality = {
+  /** Plate width in the source frame's pixels. The single most decisive number here. */
+  plateWidthPx: number | null;
+  /** Detector confidence for that candidate — low means the box itself may be wrong. */
+  detectionConfidence: number | null;
+  /** Relative focus score. Only comparable within one clip, never across clips. */
+  sharpness: number | null;
+  /** Distinct frame dimensions as decoded server-side, e.g. "1280x720". */
+  frameSizes: string[];
+  /** How many crops were found, and how many got a read. */
+  platesDetected: number | null;
+  readsAttempted: number | null;
+  /** Independent reads that agreed. Below the threshold means a reading was refused. */
+  agreement: number | null;
+  /** What the reader returned per attempt, including anything rejected. */
+  reads: { ok?: boolean; plate?: string | null; rejected?: string; note?: string }[];
+  /** Why the stage never ran, when it did not. */
+  skippedReason: string | null;
+};
+
+/** Narrow `unknown` without trusting its shape — `debug` is free-form by design. */
+function dig(source: unknown, ...path: string[]): unknown {
+  let current: unknown = source;
+  for (const key of path) {
+    if (typeof current !== 'object' || current === null) return undefined;
+    current = (current as Record<string, unknown>)[key];
+  }
+  return current;
+}
+
+function asNum(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+export function extractCaptureQuality(debug: unknown): CaptureQuality {
+  const candidates = dig(debug, 'plateStage', 'candidates');
+  // The candidates are already sorted best-first by the server, so index 0 is the crop the
+  // reading actually came from in the common case.
+  const best = Array.isArray(candidates) ? candidates[0] : undefined;
+  const sizes = dig(debug, 'yolo', 'frameSizes');
+  const reads = dig(debug, 'plateStage', 'reads');
+
+  return {
+    plateWidthPx: asNum(dig(best, 'plateWidthPx')),
+    detectionConfidence: asNum(dig(best, 'detectionConfidence')),
+    sharpness: asNum(dig(best, 'sharpness')),
+    frameSizes: Array.isArray(sizes) ? sizes.filter((s): s is string => typeof s === 'string') : [],
+    platesDetected: asNum(dig(debug, 'plateStage', 'platesDetected')),
+    readsAttempted: asNum(dig(debug, 'plateStage', 'readsAttempted')),
+    agreement: asNum(dig(debug, 'plateStage', 'agreement')),
+    reads: Array.isArray(reads) ? (reads as CaptureQuality['reads']) : [],
+    skippedReason: typeof dig(debug, 'plateStage', 'skippedReason') === 'string'
+      ? (dig(debug, 'plateStage', 'skippedReason') as string)
+      : null,
+  };
+}
+
+/**
+ * The verdict on a plate width, and what to do about it.
+ *
+ * The thresholds are the ones the plate stage's own comments give: below roughly 50px there
+ * is not enough information in the source for any reader to recover, so the fix is the
+ * capture and no amount of prompt or model work will help. Stating that on screen is the
+ * difference between fixing the right thing and tuning the wrong one for a week.
+ */
+export function describePlateWidth(
+  widthPx: number | null,
+): { verdict: string; advice: string; tone: 'bad' | 'ok' | 'good' } | null {
+  if (widthPx === null) return null;
+  if (widthPx < 50) {
+    return {
+      verdict: 'Too small to read',
+      advice: 'The detail was never captured. Fix the capture — get closer, zoom in, or '
+        + 'raise capture resolution. No reader can recover this.',
+      tone: 'bad',
+    };
+  }
+  if (widthPx < 120) {
+    return {
+      verdict: 'Workable',
+      advice: 'Enough detail to be worth tuning. If the read still fails here, the reader '
+        + 'is the thing to change.',
+      tone: 'ok',
+    };
+  }
+  return {
+    verdict: 'Plenty of detail',
+    advice: 'The capture is not the limit. A wrong or missing read at this size means the '
+      + 'reader is at fault, not the camera.',
+    tone: 'good',
+  };
+}

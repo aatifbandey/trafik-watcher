@@ -3,8 +3,10 @@ import { fetchDebug, type Violation } from '../lib/api';
 import {
   describeLocation,
   describePlate,
+  describePlateWidth,
   describeRiders,
   describeVerdict,
+  extractCaptureQuality,
   formatConfidence,
   formatDateTime,
   formatDuration,
@@ -148,15 +150,129 @@ export function ViolationRow({ violation, apiKey }: { violation: Violation; apiK
             </>
           )}
 
-          <h4>Diagnostics</h4>
-          {loadingDebug && <p className="muted">Loading…</p>}
+          {loadingDebug && <p className="muted">Loading diagnostics…</p>}
           {debugError && <p className="error">{debugError}</p>}
+
+          {debug !== null && <CaptureQualityPanel debug={debug} />}
+
           {debug !== null && (
-            <pre className="debug">{JSON.stringify(debug, null, 2)}</pre>
+            <details className="raw">
+              <summary>Raw diagnostics</summary>
+              <pre className="debug">{JSON.stringify(debug, null, 2)}</pre>
+            </details>
           )}
         </div>
       )}
     </li>
+  );
+}
+
+/**
+ * The capture-quality read-out: why this plate came back the way it did.
+ *
+ * Separate from the raw JSON because the raw JSON is where these numbers went to die. The
+ * question it answers is the only one that matters when a plate is unreadable — was the
+ * detail ever captured, or was it captured and misread? Those have opposite fixes, and
+ * guessing wrong means a week spent tuning a reader that was never the problem.
+ */
+function CaptureQualityPanel({ debug }: { debug: unknown }) {
+  const quality = extractCaptureQuality(debug);
+  const widthVerdict = describePlateWidth(quality.plateWidthPx);
+
+  if (quality.skippedReason) {
+    return (
+      <>
+        <h4>Capture quality</h4>
+        <p className="muted">
+          The plate stage did not run: <strong>{quality.skippedReason}</strong>
+        </p>
+      </>
+    );
+  }
+
+  return (
+    <>
+      <h4>Capture quality</h4>
+
+      {widthVerdict ? (
+        <div className={`quality quality-${widthVerdict.tone}`}>
+          <div className="quality-head">
+            <span className="quality-number">{Math.round(quality.plateWidthPx ?? 0)}px</span>
+            <span className="quality-verdict">{widthVerdict.verdict}</span>
+          </div>
+          <p className="quality-advice">{widthVerdict.advice}</p>
+        </div>
+      ) : (
+        <p className="muted">
+          No plate was located in any frame, so there is no width to judge.
+          {quality.frameSizes.length > 0 && ' Check the frame size below — if the capture is '}
+          {quality.frameSizes.length > 0 && <strong>{quality.frameSizes.join(', ')}</strong>}
+          {quality.frameSizes.length > 0 && ', a distant plate may be only a few pixels wide.'}
+        </p>
+      )}
+
+      <dl className="facts">
+        <Fact
+          label="Plate width"
+          value={quality.plateWidthPx === null ? '—' : `${Math.round(quality.plateWidthPx)} px`}
+          note="in the source frame, before any enlargement"
+        />
+        <Fact
+          label="Frame size"
+          value={quality.frameSizes.length > 0 ? quality.frameSizes.join(', ') : '—'}
+          // The ceiling on everything downstream, and not inferable from the client code:
+          // expo-camera documents its videoQuality tiers as Android-only.
+          note="what the phone actually uploaded — the ceiling on all of this"
+        />
+        <Fact
+          label="Detector confidence"
+          value={quality.detectionConfidence === null ? '—' : quality.detectionConfidence.toFixed(3)}
+          note={
+            quality.detectionConfidence !== null && quality.detectionConfidence < 0.5
+              ? 'low — the box itself may be in the wrong place'
+              : undefined
+          }
+        />
+        <Fact
+          label="Sharpness"
+          value={quality.sharpness === null ? '—' : String(Math.round(quality.sharpness))}
+          note="relative only; comparable within this clip, not across clips"
+        />
+        <Fact
+          label="Plates found / read"
+          value={`${quality.platesDetected ?? 0} found, ${quality.readsAttempted ?? 0} read`}
+        />
+        <Fact
+          label="Reads agreeing"
+          value={quality.agreement === null ? '—' : String(quality.agreement)}
+          note="a plate is only reported when independent reads match exactly"
+        />
+      </dl>
+
+      {quality.reads.length > 0 && (
+        <>
+          <h4>What the reader returned</h4>
+          <ul className="reads">
+            {quality.reads.map((read, index) => (
+              <li key={index}>
+                <span className="muted small">#{index + 1}</span>{' '}
+                {read.plate ? (
+                  <code>{read.plate}</code>
+                ) : read.rejected ? (
+                  // Shown here and nowhere else: a refused reading is diagnostic, but it is
+                  // deliberately kept out of the report's `plate` field so it can never be
+                  // mistaken for a real identification.
+                  <span className="refused">rejected: <code>{read.rejected}</code></span>
+                ) : (
+                  <span className="muted">no plate offered</span>
+                )}
+                {read.note && <span className="muted small"> — {read.note}</span>}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </>
   );
 }
 
