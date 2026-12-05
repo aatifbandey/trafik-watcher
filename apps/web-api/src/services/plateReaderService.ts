@@ -1,5 +1,6 @@
 import sharp from 'sharp';
 import { plateDetectorService } from './plateDetectorService.js';
+import { stackPlateCrops } from './frameStackService.js';
 import { VisionService, type PlateReadResult } from './visionService.js';
 import type { Box } from './yoloService.js';
 
@@ -107,6 +108,15 @@ const PLATE_DEBUG_CROPS = process.env.PLATE_DEBUG_CROPS !== '0';
 const PLATE_ENHANCE = process.env.PLATE_ENHANCE === '1';
 
 /**
+ * Align and average the chosen crops into one extra image to read. Set to `0` to disable.
+ *
+ * On by default: unlike contrast work, this adds information that was genuinely recorded,
+ * just spread across frames. It costs one extra vision call per report and a few hundred
+ * milliseconds of local CPU.
+ */
+const PLATE_STACK_ENABLED = process.env.PLATE_STACK !== '0';
+
+/**
  * How many independent reads must agree before a plate is reported.
  *
  * The single most useful guard in this stage. One model reading one frame gets a character
@@ -162,6 +172,14 @@ type Candidate = {
   frameIndex: number;
   /** The enlarged JPEG actually sent to the model. */
   crop: Buffer;
+  /**
+   * The crop at the frame's own resolution, before any enlargement.
+   *
+   * Kept because stacking must work on original pixels. Combining already-upscaled images
+   * would average in each one's interpolation artefacts rather than the sensor data
+   * underneath, which is the opposite of the point.
+   */
+  native: Buffer;
   /** The plate's width in the original frame's pixels — how much real detail exists. */
   plateWidthPx: number;
   detectionConfidence: number;
@@ -345,6 +363,7 @@ async function findPlateCrop(
   return {
     frameIndex,
     crop,
+    native,
     plateWidthPx,
     detectionConfidence: best.confidence,
     sharpness,
@@ -520,9 +539,41 @@ export async function readPlateFromFrames(
 
   const chosen = candidates.slice(0, PLATE_READ_FRAMES);
 
+  /**
+   * One extra read, of all the chosen crops aligned and averaged into a single image.
+   *
+   * The only step here that recovers detail rather than rearranging it: each frame sampled
+   * the plate on a slightly different sub-pixel grid, and noise is independent between
+   * frames while the plate is not. See frameStackService.
+   *
+   * Its read is added to the pool the consensus works over, with one caveat recorded here
+   * because it is easy to miss: the stacked read is NOT statistically independent of the
+   * per-frame reads, since it is built from the same images. Two per-frame reads agreeing
+   * is stronger evidence than a per-frame read agreeing with the stack. It gets one vote
+   * because it is a genuinely different and usually better image, not because it is a
+   * separate witness.
+   */
+  const stack = PLATE_STACK_ENABLED
+    ? await stackPlateCrops(chosen.map((candidate) => candidate.native)).catch(() => null)
+    : null;
+
+  const stackedCrop = stack?.buffer
+    ? await sharp(stack.buffer)
+      .resize(PLATE_CROP_MAX_PX, PLATE_CROP_MAX_PX, {
+        fit: 'inside',
+        kernel: 'lanczos3',
+        withoutEnlargement: false,
+      })
+      .jpeg({ quality: 95 })
+      .toBuffer()
+    : null;
+
   // In parallel: these are independent questions about independent images, and running them
   // in sequence would add a full round trip per candidate to every report.
-  const reads = await Promise.all(chosen.map((candidate) => visionService.readPlate(candidate.crop)));
+  const reads = await Promise.all([
+    ...chosen.map((candidate) => visionService.readPlate(candidate.crop)),
+    ...(stackedCrop ? [visionService.readPlate(stackedCrop)] : []),
+  ]);
 
   const { plate, agreement, readIndex, unverified } = consensus(reads);
 
@@ -544,6 +595,20 @@ export async function readPlateFromFrames(
       minAgreement: PLATE_MIN_AGREEMENT,
       cropMaxPx: PLATE_CROP_MAX_PX,
       cropMaxScale: PLATE_CROP_MAX_SCALE,
+      // How the stack went. `stacked` below the number of candidates means some frames
+      // correlated too poorly to include, which is the guard working rather than failing.
+      stack: stack
+        ? {
+          stacked: stack.stacked,
+          correlations: stack.correlations,
+          skippedReason: stack.skippedReason,
+          // The last read in `reads` is the stacked one when this produced an image.
+          readIndex: stackedCrop ? reads.length - 1 : null,
+          cropDataUrl: PLATE_DEBUG_CROPS && stackedCrop
+            ? `data:image/jpeg;base64,${stackedCrop.toString('base64')}`
+            : undefined,
+        }
+        : { stacked: 0, skippedReason: 'stacking disabled' },
       candidates: chosen.map((candidate, index) => ({
         frameIndex: candidate.frameIndex,
         // The number to look at when plates come back null: below roughly 60-80px there is
