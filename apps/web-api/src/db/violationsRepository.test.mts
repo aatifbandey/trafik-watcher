@@ -13,6 +13,7 @@ import {
   recordViolation,
 } from './violationsRepository.js';
 import { boxOverlapFraction, consensus, containedFraction } from '../services/plateReaderService.js';
+import { parsePlate } from '../services/visionService.js';
 import { decideViolation } from '../services/analysisService.js';
 import { databaseConfigured, sslOption } from './pool.js';
 import type { ContentAnalysis } from '../services/analysisService.js';
@@ -205,6 +206,20 @@ check('a degenerate plate box scores zero', containedFraction([120, 150, 120, 15
 // how much of the vehicle the plate covers.
 truthy('a tiny plate inside a big vehicle is fully contained',
   containedFraction([150, 150, 155, 152], vehicle) === 1);
+
+// Every value in these two lists came out of real footage. The fragments are what the
+// models produced when they could see part of a plate; the real ones are what they produced
+// when they could read it. The floor in parsePlate has to sit in the gap between them.
+console.log('\nparsePlate length floor (fragment or plate)');
+for (const fragment of ['2085', '6101', '5011', 'U2106', 'MP04C', 'AB', '12']) {
+  check(`refuses the fragment ${fragment}`, parsePlate(fragment), null);
+}
+for (const plate of ['MP04CY2095', '04CY2095', 'TN 07 AL 1000', 'MH 12 AB 1234']) {
+  check(`accepts the plate ${plate}`, parsePlate(plate), plate);
+}
+// Still refuses the things it always refused, for reasons other than length.
+check('a non-answer of sufficient length is still refused', parsePlate('unreadable'), null);
+check('prose is still refused', parsePlate('MH12AB1234 (partial)'), null);
 
 // Alternates must be one per vehicle, not one per frame. Real footage produced two
 // "alternatives" that were the same parked car from two frames — a choice with no answer.

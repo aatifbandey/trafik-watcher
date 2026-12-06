@@ -163,6 +163,9 @@ function extractJson(content: string): Record<string, unknown> | null {
   }
 }
 
+/** Fewer characters than this is a fragment rather than a plate. See `parsePlate`. */
+const PLATE_MIN_CHARACTERS = Number(process.env.PLATE_MIN_CHARACTERS) || 6;
+
 /** Longer than any real plate; anything beyond this is a sentence, not a transcription. */
 const PLATE_MAX_LENGTH = 16;
 
@@ -207,9 +210,22 @@ export function parsePlate(raw: unknown): string | null {
   // Plates are alphanumeric with at most spaces and hyphens. Punctuation means prose.
   if (!/^[A-Z0-9][A-Z0-9 -]*$/.test(cleaned)) return null;
 
-  // Three characters is below every real plate format, so anything shorter is a fragment
-  // the model should have reported as null.
-  if (alphanumeric.length < 3) return null;
+  /**
+   * Below this many characters it is a fragment, not a plate.
+   *
+   * Was 3, which is below every real format but also below every *partial* read, so it
+   * rejected nothing that mattered. Measured against real footage: every fragment the
+   * models produced was five characters or fewer — `2085`, `6101`, `5011`, `U2106`,
+   * `MP04C` — while every genuine reading was eight or more: `MP04CY2095`,
+   * `TN 07 AL 1000`, `04CY2095`. The gap between those two sets is wide and empty.
+   *
+   * Six is deliberately below the Indian minimum of eight rather than at it. The purpose is
+   * to catch fragments, not to enforce a national format: a plate shortened by a missing
+   * state code is still identifying, older and non-standard plates exist, and a reading
+   * that survives this still has to be corroborated by a second read before it is reported.
+   * Tunable because the right floor is jurisdictional.
+   */
+  if (alphanumeric.length < PLATE_MIN_CHARACTERS) return null;
 
   return cleaned;
 }
