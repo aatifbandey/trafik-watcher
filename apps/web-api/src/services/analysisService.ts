@@ -342,7 +342,52 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
   }
 
   const riderFrameIndexes = riderFrames.map((entry) => entry.frameIndex);
-  const vehicleFrameIndexes = vehicleFrames.map((entry) => entry.frameIndex);
+
+  /**
+   * A report is about ONE vehicle across the whole clip, not about whatever won each frame.
+   *
+   * The subject used to be picked per frame, which produced the worst bug this system has
+   * had. A clip of a scooter with a car behind it detected the scooter in two frames and
+   * only the car in the third — so in that third frame the car became the subject, its
+   * plate was found with containment 1.0, and the car's registration became the report's
+   * plate. Every individual step behaved correctly; nothing was responsible for the clip
+   * being about one vehicle.
+   *
+   * The rule: if a two-wheeler appears anywhere in the clip, the report is about a
+   * two-wheeler. Both violation rules are about two-wheelers, so a clip that contains one
+   * is a clip about it — and a car can then only ever be an alternate, never the answer.
+   * A frame where the two-wheeler is not visible contributes nothing to the primary plate,
+   * which is correct: it holds no view of the vehicle in question.
+   */
+  const clipHasTwoWheeler = vehicleFrames.some((entry) =>
+    entry.vehicles.some((vehicle) => vehicle.twoWheeler));
+
+  const primaryFrames: InspectedFrame[] = clipHasTwoWheeler
+    ? vehicleFrames
+      .map((entry): InspectedFrame | null => {
+        // Largest two-wheeler in this frame: with several, the nearest is the one the clip
+        // was aimed at, and area is the only proxy for distance available here.
+        const twoWheelers = entry.vehicles.filter((vehicle) => vehicle.twoWheeler);
+        if (twoWheelers.length === 0) return null;
+        const chosen = twoWheelers.reduce((a, b) =>
+          (b.box[2] - b.box[0]) * (b.box[3] - b.box[1]) > (a.box[2] - a.box[0]) * (a.box[3] - a.box[1])
+            ? b
+            : a);
+        return {
+          ...entry,
+          vehicleBox: chosen.box,
+          // Re-flagged so the plate stage treats every other vehicle, including one that
+          // YOLO had called the subject, as an alternate.
+          vehicles: entry.vehicles.map((vehicle) => ({
+            ...vehicle,
+            isSubject: vehicle.box === chosen.box,
+          })),
+        };
+      })
+      .filter((entry): entry is InspectedFrame => entry !== null)
+    : vehicleFrames;
+
+  const vehicleFrameIndexes = primaryFrames.map((entry) => entry.frameIndex);
 
   // What the phone actually uploaded, as decoded here.
   //
@@ -393,8 +438,8 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
      * vehicle's plate was never attempted however clearly YOLO had seen the vehicle. The
      * helmet rule needs a rider; a registration plate does not.
      */
-    const parkedPlateStage = vehicleFrames.length > 0
-      ? await readPlateFromFrames(vehicleFrames)
+    const parkedPlateStage = primaryFrames.length > 0
+      ? await readPlateFromFrames(primaryFrames)
       : null;
 
     const plate = parkedPlateStage?.plate ?? null;
@@ -476,7 +521,7 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
     visionService.inspectFrames(visionFrames),
     // Vehicle frames, not rider frames: the plate belongs to the machine, and a frame where
     // the rider has moved out of shot can still hold the clearest view of the plate.
-    readPlateFromFrames(vehicleFrames.length > 0 ? vehicleFrames : riderFrames),
+    readPlateFromFrames(primaryFrames.length > 0 ? primaryFrames : riderFrames),
   ]);
 
   // Only trust a count that came back from a model that actually answered. Everything else

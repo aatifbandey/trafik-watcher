@@ -277,6 +277,31 @@ export function containedFraction(plate: Box, vehicle: Box): number {
 }
 
 /**
+ * Intersection over union of two boxes — are these the same object?
+ *
+ * Symmetric, unlike `containedFraction`: the question here is whether two detections are
+ * the same vehicle, not whether one belongs to the other, so neither box is privileged.
+ */
+export function boxOverlapFraction(a: Box, b: Box): number {
+  const left = Math.max(a[0], b[0]);
+  const top = Math.max(a[1], b[1]);
+  const right = Math.min(a[2], b[2]);
+  const bottom = Math.min(a[3], b[3]);
+
+  const intersection = Math.max(0, right - left) * Math.max(0, bottom - top);
+  if (intersection === 0) return 0;
+
+  const areaA = Math.max(0, a[2] - a[0]) * Math.max(0, a[3] - a[1]);
+  const areaB = Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]);
+  const union = areaA + areaB - intersection;
+
+  return union > 0 ? intersection / union : 0;
+}
+
+/** Overlap above which two detections in different frames are treated as one vehicle. */
+const SAME_VEHICLE_OVERLAP = Number(process.env.PLATE_SAME_VEHICLE_OVERLAP) || 0.4;
+
+/**
  * How much of a plate must sit inside the chosen vehicle's box to count as its plate.
  *
  * Not 1.0: YOLO's vehicle box sits tight against the machine and a number plate protrudes
@@ -751,9 +776,31 @@ export async function readPlateFromFrames(
     }
   }
 
-  const chosenAlternates = alternateCrops
-    .sort((a, b) => b.candidate.score - a.candidate.score)
-    .slice(0, ALTERNATE_READ_LIMIT);
+  /**
+   * One entry per vehicle, not one per frame.
+   *
+   * Without this the same car appears as several alternates — once for every frame it was
+   * detected in — which is what real footage produced: two "alternatives" that were the
+   * same parked car from frames 0 and 1. A reviewer choosing between two pictures of one
+   * vehicle is being asked a question with no answer.
+   *
+   * Identity is approximated by box overlap rather than tracked properly. Frames here are
+   * seconds apart, so a stationary vehicle barely moves and overlaps heavily, while a
+   * genuinely different vehicle does not. A fast-moving vehicle may still slip through as
+   * two entries — acceptable, because two views of one moving vehicle are at least two
+   * different views, and the cap keeps the list short regardless.
+   */
+  const deduped: typeof alternateCrops = [];
+  for (const entry of alternateCrops.sort((a, b) => b.candidate.score - a.candidate.score)) {
+    const alreadySeen = deduped.some(
+      (kept) =>
+        kept.vehicle.className === entry.vehicle.className
+        && boxOverlapFraction(kept.vehicle.box, entry.vehicle.box) >= SAME_VEHICLE_OVERLAP,
+    );
+    if (!alreadySeen) deduped.push(entry);
+  }
+
+  const chosenAlternates = deduped.slice(0, ALTERNATE_READ_LIMIT);
 
   const alternateReads = await Promise.all(
     chosenAlternates.map((entry) => visionService.readPlate(entry.candidate.crop)),

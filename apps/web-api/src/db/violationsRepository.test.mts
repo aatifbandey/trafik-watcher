@@ -12,7 +12,7 @@ import {
   buildSummary,
   recordViolation,
 } from './violationsRepository.js';
-import { consensus, containedFraction } from '../services/plateReaderService.js';
+import { boxOverlapFraction, consensus, containedFraction } from '../services/plateReaderService.js';
 import { decideViolation } from '../services/analysisService.js';
 import { databaseConfigured, sslOption } from './pool.js';
 import type { ContentAnalysis } from '../services/analysisService.js';
@@ -205,6 +205,23 @@ check('a degenerate plate box scores zero', containedFraction([120, 150, 120, 15
 // how much of the vehicle the plate covers.
 truthy('a tiny plate inside a big vehicle is fully contained',
   containedFraction([150, 150, 155, 152], vehicle) === 1);
+
+// Alternates must be one per vehicle, not one per frame. Real footage produced two
+// "alternatives" that were the same parked car from two frames — a choice with no answer.
+console.log('\nboxOverlapFraction (is this the same vehicle)');
+check('identical boxes', boxOverlapFraction([0, 0, 100, 100], [0, 0, 100, 100]), 1);
+check('no overlap at all', boxOverlapFraction([0, 0, 50, 50], [200, 200, 250, 250]), 0);
+// A parked vehicle drifting a few pixels between frames — must read as one vehicle.
+truthy('a near-identical box is the same vehicle',
+  boxOverlapFraction([0, 0, 100, 100], [4, 4, 104, 104]) >= 0.4);
+// Two vehicles side by side, slightly touching — must read as two.
+truthy('a barely-touching box is a different vehicle',
+  boxOverlapFraction([0, 0, 100, 100], [90, 0, 190, 100]) < 0.4);
+// Symmetric, unlike containment: neither box is privileged.
+check('order does not matter',
+  boxOverlapFraction([0, 0, 100, 100], [50, 50, 150, 150]),
+  boxOverlapFraction([50, 50, 150, 150], [0, 0, 100, 100]));
+check('a degenerate box overlaps nothing', boxOverlapFraction([5, 5, 5, 5], [0, 0, 100, 100]), 0);
 
 // The only place this codebase accuses anyone of an offence, and the place it got it wrong:
 // a parked motorcycle was reported for no-helmet because nothing asked whether anyone was
