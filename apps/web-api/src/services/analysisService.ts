@@ -1,7 +1,7 @@
 import sharp from 'sharp';
-import { readPlateFromFrames } from './plateReaderService.js';
+import { readPlateFromFrames, type AlternateCandidate } from './plateReaderService.js';
 import { VisionService } from './visionService.js';
-import { PERSON_CLASS, yoloService, type Box } from './yoloService.js';
+import { PERSON_CLASS, yoloService, type Box, type VehicleDetection } from './yoloService.js';
 
 export type ContentAnalysis = {
   human: boolean;
@@ -53,6 +53,18 @@ export type ContentAnalysis = {
    * Clients must label it as unverified wherever they show it.
    */
   plateUnverified: string | null;
+  /**
+   * Plates found on the other vehicles in shot, for a human to choose between.
+   *
+   * On a real road there is nearly always more than one vehicle, so "which vehicle is this
+   * report about" has genuine ambiguity in it. Keeping the alternatives lets a reviewer
+   * settle that instead of the pipeline guessing silently — which is how a car parked
+   * behind a scooter came to have its registration reported as the scooter's.
+   *
+   * Each is a single uncorroborated read and must be labelled as such. None of these is
+   * ever promoted to `plate` by the server; only a person can do that.
+   */
+  plateAlternates: AlternateCandidate[];
   /** Which stage produced `plate`: the dedicated reader, the combined call, or neither. */
   plateSource: 'plate-stage' | 'combined-call' | 'none';
   /**
@@ -302,6 +314,8 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
     subjectBox: Box | null;
     vehicleBox: Box | null;
     frameIndex: number;
+    /** Every vehicle in this frame, so the plate stage can offer the alternatives. */
+    vehicles: VehicleDetection[];
   };
 
   const riderFrames: InspectedFrame[] = [];
@@ -313,11 +327,11 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
   // Every frame is scored, rather than stopping at the first hit, because the frames a
   // rider appears in are exactly the ones worth showing the vision model.
   for (const [frameIndex, frame] of frames.entries()) {
-    const { riderFound, labels, peopleOnTwoWheeler, subjectBox, vehicleBox } =
+    const { riderFound, labels, peopleOnTwoWheeler, subjectBox, vehicleBox, vehicles } =
       await yoloService.inspectFrame(frame);
     labels.forEach((label) => detectedLabels.add(label));
 
-    const inspected: InspectedFrame = { frame, subjectBox, vehicleBox, frameIndex };
+    const inspected: InspectedFrame = { frame, subjectBox, vehicleBox, frameIndex, vehicles };
     if (riderFound) riderFrames.push(inspected);
     // A vehicle box is produced whenever any vehicle was detected — `pickSubject` does not
     // require a person — so this is the honest test for "is there a machine here".
@@ -403,6 +417,7 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
       // No combined call happens on this branch, so the plate stage's own uncorroborated
       // reading is the only lead there can be.
       plateUnverified: plate === null ? plateUnverified : null,
+      plateAlternates: parkedPlateStage?.alternates ?? [],
       plateSource: plate ? 'plate-stage' : 'none',
       violationReasons: [],
       confidence: 0,
@@ -573,6 +588,7 @@ export async function analyzeFrames(frames: Buffer[]): Promise<ContentAnalysis> 
     plate,
     plateDiscarded,
     plateUnverified,
+    plateAlternates: plateStage.alternates ?? [],
     plateSource,
     violationReasons,
     confidence: visionResult.confidence ?? 0,

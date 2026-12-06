@@ -42,8 +42,22 @@ const rawSchema = await fs.readFile(path.join(__dirname, 'schema.sql'), 'utf8');
 //   2. `alter table ... enable row level security` — pg-mem cannot parse it. Its effect is
 //      not testable here anyway: it denies rows to roles that do not bypass RLS, and
 //      pg-mem has no role system.
-const withoutCheck = rawSchema.replace(/ check \(id ~ '[^']*'\)/, '');
-ok('the id CHECK constraint was present and stripped for pg-mem', withoutCheck !== rawSchema);
+/**
+ * Comments go first, before anything tries to reason about statements.
+ *
+ * Learned the hard way: the strip below matches an ALTER with `[^;]*`, and a `--` comment
+ * inside that statement contained a semicolon ("a single uncorroborated read; none is ever
+ * promoted"). Real Postgres ignores a semicolon in a comment, so the schema applied fine
+ * against Neon while this test saw the statement end mid-comment and fed pg-mem a fragment.
+ *
+ * Removing comments first makes the rest robust to however the prose is written, which is
+ * the right trade — the alternative was banning semicolons from comments, which constrains
+ * the explanation to suit the test.
+ */
+const uncommented = rawSchema.replace(/--[^\n]*/g, '');
+
+const withoutCheck = uncommented.replace(/ check \(id ~ '[^']*'\)/, '');
+ok('the id CHECK constraint was present and stripped for pg-mem', withoutCheck !== uncommented);
 
 const withoutRls = withoutCheck.replace(
   /alter table violations enable row level security;/,
@@ -59,7 +73,7 @@ const schema = withoutRls
   .replace(/alter table violations\s+[^;]*add column if not exists[^;]*;/g, '')
   .replace(
     /debug jsonb not null default '\{\}'::jsonb/,
-    "debug jsonb not null default '{}'::jsonb,\n  plate_unverified text",
+    "debug jsonb not null default '{}'::jsonb,\n  plate_unverified text,\n  plate_alternates jsonb not null default '[]'::jsonb",
   );
 ok('the post-ship ALTER was present and folded in for pg-mem', schema !== withoutRls);
 
@@ -89,7 +103,7 @@ const expected = [
   'id', 'created_at', 'captured_at', 'duration_ms', 'captured_by',
   'latitude', 'longitude', 'location_accuracy_m',
   'violation', 'reasons', 'helmet_checked', 'helmet', 'person_count', 'max_riders',
-  'confidence', 'plate', 'plate_source', 'plate_discarded', 'plate_unverified',
+  'confidence', 'plate', 'plate_source', 'plate_discarded', 'plate_unverified', 'plate_alternates',
   'frame_count', 'rider_frame_indexes', 'violation_frame_indexes', 'plate_frame_index',
   'file_url_path', 'thumbnail_path', 'summary', 'model_notes', 'debug',
 ];

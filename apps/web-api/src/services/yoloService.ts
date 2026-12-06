@@ -78,6 +78,32 @@ export type FrameInspection = {
    * localises inside this tighter box instead.
    */
   vehicleBox: Box | null;
+  /**
+   * Every vehicle in the frame, not only the one chosen as the subject.
+   *
+   * Added because discarding the others was hiding the single worst failure this system
+   * has produced: a car parked behind a scooter had its registration reported as the
+   * scooter's. With only the winner kept, that could not even be described — there was no
+   * record that a second vehicle had been in shot at all.
+   *
+   * On a real road there is nearly always more than one vehicle, so "which one is this
+   * report about" is a question with genuine ambiguity. Keeping the alternatives lets a
+   * human resolve it instead of forcing the pipeline to guess silently.
+   */
+  vehicles: VehicleDetection[];
+};
+
+/** One vehicle in one frame, with the riders found on it. */
+export type VehicleDetection = {
+  box: Box;
+  className: string;
+  confidence: number;
+  /** Whether a helmet rule could apply to it at all. */
+  twoWheeler: boolean;
+  /** People overlapping it enough to be riding it. */
+  riders: number;
+  /** True for the vehicle this frame's subject box was built from. */
+  isSubject: boolean;
 };
 
 type Detection = {
@@ -129,6 +155,19 @@ export class YoloService {
       peopleOnTwoWheeler,
       subjectBox: subject?.box ?? null,
       vehicleBox: subject?.vehicleBox ?? null,
+      vehicles: vehicles.map((vehicle) => ({
+        box: vehicle.box,
+        className: vehicle.className,
+        confidence: vehicle.confidence,
+        twoWheeler: TWO_WHEELER_CLASSES.has(vehicle.className),
+        riders: people.filter(
+          (person) => this.overlapFraction(person.box, vehicle.box) >= RIDER_OVERLAP_THRESHOLD,
+        ).length,
+        // Compared by box identity, not by value: `pickSubject` returns the same object
+        // reference it was given, and two vehicles of the same class can share a box value
+        // after rounding.
+        isSubject: subject?.vehicleBox === vehicle.box,
+      })),
     };
   }
 

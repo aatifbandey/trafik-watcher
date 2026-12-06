@@ -2,7 +2,7 @@ import sharp from 'sharp';
 import { plateDetectorService } from './plateDetectorService.js';
 import { stackPlateCrops } from './frameStackService.js';
 import { VisionService, type PlateReadResult } from './visionService.js';
-import type { Box } from './yoloService.js';
+import type { Box, VehicleDetection } from './yoloService.js';
 
 /**
  * Stage 3: read the licence plate, as its own pass over its own images.
@@ -117,6 +117,15 @@ const PLATE_ENHANCE = process.env.PLATE_ENHANCE === '1';
 const PLATE_STACK_ENABLED = process.env.PLATE_STACK !== '0';
 
 /**
+ * How many other vehicles in shot get their plate read, for a reviewer to choose between.
+ *
+ * Each is one vision call. Two covers the common case of one other vehicle beside or behind
+ * the subject, and a reviewer asked to choose between more than a few options is being made
+ * to do the pipeline's job rather than check it.
+ */
+const ALTERNATE_READ_LIMIT = Number(process.env.PLATE_ALTERNATES) || 2;
+
+/**
  * How many independent reads must agree before a plate is reported.
  *
  * The single most useful guard in this stage. One model reading one frame gets a character
@@ -140,6 +149,31 @@ const PLATE_SEARCH_MAX_PX = Number(process.env.PLATE_SEARCH_MAX_PX) || 1280;
 
 const visionService = new VisionService();
 
+/**
+ * A plate found on a vehicle that was NOT the subject of the report.
+ *
+ * Kept and reported rather than discarded, because on a real road there is nearly always
+ * another vehicle in shot and "which one is this about" is a genuinely ambiguous question.
+ * A car parked behind a scooter had its registration reported as the scooter's, and with
+ * only the winner kept there was no record that a second vehicle had even been there.
+ *
+ * Deliberately read once rather than corroborated: these exist for a human to choose
+ * between, not to be reported as anybody's plate. One read is enough to show a person what
+ * the other vehicle was.
+ */
+export type AlternateCandidate = {
+  vehicleClass: string;
+  twoWheeler: boolean;
+  riders: number;
+  frameIndex: number;
+  plateWidthPx: number;
+  /** Single uncorroborated read. Never to be presented as a confirmed plate. */
+  plate: string | null;
+  confidence?: number;
+  /** The crop, so a reviewer can see which vehicle this is. */
+  cropDataUrl?: string;
+};
+
 export type PlateStageResult = {
   /** The agreed plate, or null. Already through `parsePlate`. */
   plate: string | null;
@@ -153,6 +187,13 @@ export type PlateStageResult = {
    * answers, which need different fixes — more capture versus more read attempts.
    */
   unverified?: string | null;
+  /**
+   * Plates found on the other vehicles in shot, best first.
+   *
+   * For a human to pick from when the automatic choice is wrong. Never promoted to `plate`
+   * by any code path — see AlternateCandidate.
+   */
+  alternates?: AlternateCandidate[];
   /**
    * Which uploaded frame the reported plate was read from, or null when there is no plate.
    *
@@ -585,6 +626,13 @@ export async function readPlateFromFrames(
      * the image a plate came from. Falls back to the array position when absent.
      */
     frameIndex?: number;
+    /**
+     * Every vehicle YOLO found in this frame, including the subject.
+     *
+     * Used to build the alternate candidates — the other vehicles a reviewer may need to
+     * choose between. Optional so callers that do not care still work.
+     */
+    vehicles?: VehicleDetection[];
   }>,
 ): Promise<PlateStageResult> {
   if (!PLATE_READER_ENABLED) {
@@ -679,6 +727,54 @@ export async function readPlateFromFrames(
     ...(stackedCrop ? [visionService.readPlate(stackedCrop)] : []),
   ]);
 
+  /**
+   * Plates on the vehicles that were not chosen.
+   *
+   * One detector pass per other vehicle per frame — local and cheap — then a single vision
+   * read of the best few. Capped at ALTERNATE_READ_LIMIT because each is an API call, and
+   * because a reviewer choosing between more than a couple of options is being asked to do
+   * the pipeline's job rather than check it.
+   */
+  const alternates: AlternateCandidate[] = [];
+  const alternateCrops: Array<{ candidate: Candidate; vehicle: VehicleDetection }> = [];
+
+  for (const [index, entry] of frames.entries()) {
+    for (const vehicle of entry.vehicles ?? []) {
+      if (vehicle.isSubject) continue;
+      const found = await findPlateCrop(
+        entry.frame,
+        vehicle.box,
+        vehicle.box,
+        entry.frameIndex ?? index,
+      ).catch(() => null);
+      if (found) alternateCrops.push({ candidate: found, vehicle });
+    }
+  }
+
+  const chosenAlternates = alternateCrops
+    .sort((a, b) => b.candidate.score - a.candidate.score)
+    .slice(0, ALTERNATE_READ_LIMIT);
+
+  const alternateReads = await Promise.all(
+    chosenAlternates.map((entry) => visionService.readPlate(entry.candidate.crop)),
+  );
+
+  chosenAlternates.forEach((entry, index) => {
+    const read = alternateReads[index];
+    alternates.push({
+      vehicleClass: entry.vehicle.className,
+      twoWheeler: entry.vehicle.twoWheeler,
+      riders: entry.vehicle.riders,
+      frameIndex: entry.candidate.frameIndex,
+      plateWidthPx: Math.round(entry.candidate.plateWidthPx),
+      plate: read.plate,
+      confidence: read.confidence,
+      cropDataUrl: PLATE_DEBUG_CROPS
+        ? `data:image/jpeg;base64,${entry.candidate.crop.toString('base64')}`
+        : undefined,
+    });
+  });
+
   const { plate, agreement, readIndex, unverified } = consensus(reads);
 
   // `reads` and `chosen` are built by parallel maps over the same array, so index i of one
@@ -689,6 +785,7 @@ export async function readPlateFromFrames(
     plate,
     agreement,
     unverified,
+    alternates,
     plateFrameIndex,
     ran: true,
     debug: {

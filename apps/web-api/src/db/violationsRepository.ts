@@ -58,6 +58,13 @@ export type ViolationRow = {
   plate_discarded: boolean;
   /** One model's uncorroborated reading. Must be labelled unverified wherever shown. */
   plate_unverified: string | null;
+  /**
+   * Plates on the other vehicles in shot, for a reviewer to choose between.
+   *
+   * Each is a single uncorroborated read. The server never promotes one of these to
+   * `plate`; deciding which vehicle a report is about is a judgement only a person makes.
+   */
+  plate_alternates: unknown[];
   frame_count: number | null;
   rider_frame_indexes: number[];
   violation_frame_indexes: number[];
@@ -194,14 +201,14 @@ export async function recordViolation(input: {
        id, captured_at, duration_ms, captured_by,
        latitude, longitude, location_accuracy_m,
        violation, reasons, helmet_checked, helmet, person_count, max_riders, confidence,
-       plate, plate_source, plate_discarded, plate_unverified,
+       plate, plate_source, plate_discarded, plate_unverified, plate_alternates,
        frame_count, rider_frame_indexes, violation_frame_indexes, plate_frame_index,
        file_url_path, thumbnail_path, summary, model_notes, debug
      ) values (
        $1, $2, $3, $4,
        $5, $6, $7,
        $8, $9, $10, $11, $12, $13, $14,
-       $15, $16, $17, $27,
+       $15, $16, $17, $27, $28,
        $18, $19, $20, $21,
        $22, $23, $24, $25, $26
      )
@@ -239,6 +246,7 @@ export async function recordViolation(input: {
       // circular or oversized value from failing deep inside the driver.
       JSON.stringify({ ...analysis.debug, clientMeta: input.clientMeta ?? null }),
       analysis.plateUnverified,
+      JSON.stringify(analysis.plateAlternates ?? []),
     ],
   );
 
@@ -290,7 +298,7 @@ export async function listViolations(options: {
     `select id, created_at, captured_at, duration_ms, captured_by,
             latitude, longitude, location_accuracy_m,
             violation, reasons, helmet_checked, helmet, person_count, max_riders, confidence,
-            plate, plate_source, plate_discarded, plate_unverified,
+            plate, plate_source, plate_discarded, plate_unverified, plate_alternates,
             frame_count, rider_frame_indexes, violation_frame_indexes, plate_frame_index,
             file_url_path, thumbnail_path, summary, model_notes
        from violations

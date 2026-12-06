@@ -217,7 +217,11 @@ alter table violations
   -- A plate a model did read but which no second independent read confirmed. Deliberately
   -- NOT merged into `plate`: that column is corroborated and safe to act on, this one is a
   -- lead to check against the footage by hand. Any UI showing it must label it unverified.
-  add column if not exists plate_unverified text;
+  add column if not exists plate_unverified text,
+  -- Plates found on the OTHER vehicles in shot, as a JSON array, for a reviewer to choose
+  -- between. Each is a single uncorroborated read, and none is ever promoted to `plate` by the
+  -- server. Only a person can decide which vehicle a report is about.
+  add column if not exists plate_alternates jsonb not null default '[]'::jsonb;
 
 -- Row-level security, on with no policies, which denies every row to every role that does
 -- not bypass RLS.

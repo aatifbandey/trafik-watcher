@@ -35,7 +35,7 @@ const cols = await tryQuery<{ column_name: string; data_type: string; is_nullabl
     order by ordinal_position`,
 );
 const byName = new Map((cols?.rows ?? []).map((c) => [c.column_name, c]));
-eq('28 columns', cols?.rows.length, 28);
+eq('29 columns', cols?.rows.length, 29);
 
 // pg-mem could not answer these; the real catalog can.
 ok('id is text, not bpchar', byName.get('id')?.data_type === 'text', byName.get('id')?.data_type);
