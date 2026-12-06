@@ -183,6 +183,10 @@ type Candidate = {
   /** The plate's width in the original frame's pixels — how much real detail exists. */
   plateWidthPx: number;
   detectionConfidence: number;
+  /** Plates found anywhere in the search region, including neighbouring vehicles'. */
+  platesInRegion: number;
+  /** Fraction of the chosen plate inside the vehicle's own box. */
+  containment: number;
   sharpness: number;
   score: number;
 };
@@ -211,6 +215,35 @@ async function sharpnessScore(crop: Buffer): Promise<number> {
     return 0;
   }
 }
+
+/**
+ * How much of a plate's box falls inside the vehicle's own box, as a fraction of the plate.
+ *
+ * Asymmetric on purpose: the question is "does this plate belong to that vehicle", so what
+ * matters is how much of the *plate* is inside the vehicle, not how much of the vehicle is
+ * covered by the plate.
+ */
+export function containedFraction(plate: Box, vehicle: Box): number {
+  const left = Math.max(plate[0], vehicle[0]);
+  const top = Math.max(plate[1], vehicle[1]);
+  const right = Math.min(plate[2], vehicle[2]);
+  const bottom = Math.min(plate[3], vehicle[3]);
+
+  const overlap = Math.max(0, right - left) * Math.max(0, bottom - top);
+  const plateArea = Math.max(0, plate[2] - plate[0]) * Math.max(0, plate[3] - plate[1]);
+
+  return plateArea > 0 ? overlap / plateArea : 0;
+}
+
+/**
+ * How much of a plate must sit inside the chosen vehicle's box to count as its plate.
+ *
+ * Not 1.0: YOLO's vehicle box sits tight against the machine and a number plate protrudes
+ * slightly below the bodywork on many two-wheelers, so a genuine plate often hangs a little
+ * outside. 0.5 accepts that while still rejecting a plate that is mostly on a different
+ * vehicle.
+ */
+const MIN_PLATE_CONTAINMENT = Number(process.env.PLATE_MIN_CONTAINMENT) || 0.5;
 
 /** A padded, in-bounds region from a box, or null when it degenerates. */
 function paddedRegion(
@@ -282,21 +315,58 @@ async function findPlateCrop(
   if (!searchWidth) return null;
 
   const detections = await plateDetectorService.detectPlates(searchBuffer);
-  const best = detections[0];
-  if (!best) return null;
+  if (detections.length === 0) return null;
 
-  // Map the box out of search-image space and back into the upright frame.
+  // Map the boxes out of search-image space and back into the upright frame.
   const regionWidth = region?.width ?? frameWidth;
   const scale = searchWidth / regionWidth;
   const offsetX = region?.left ?? 0;
   const offsetY = region?.top ?? 0;
 
-  const plateBox: Box = [
-    offsetX + best.box[0] / scale,
-    offsetY + best.box[1] / scale,
-    offsetX + best.box[2] / scale,
-    offsetY + best.box[3] / scale,
-  ];
+  const mapped = detections.map((detection) => ({
+    confidence: detection.confidence,
+    box: [
+      offsetX + detection.box[0] / scale,
+      offsetY + detection.box[1] / scale,
+      offsetX + detection.box[2] / scale,
+      offsetY + detection.box[3] / scale,
+    ] as Box,
+  }));
+
+  /**
+   * The plate has to belong to the vehicle that was chosen, not merely be near it.
+   *
+   * This used to take `detections[0]` — the highest-confidence plate anywhere in the search
+   * region — and the search region is the vehicle box padded by PLATE_SEARCH_PADDING. A car
+   * stopped close behind a scooter falls inside that padding, and a car's plate is larger,
+   * flatter and better lit than a scooter's, so it wins on confidence every time. Real
+   * footage did exactly this: a scooter was correctly selected as the subject and the car
+   * behind it was the plate that got read and reported.
+   *
+   * Reporting the wrong vehicle's registration is the worst output this system can produce
+   * — worse than reporting none, and worse than a misread, because it is confidently and
+   * precisely wrong about whose vehicle it is.
+   *
+   * So containment decides first and confidence only breaks ties among contained plates.
+   * `vehicleBox` is the un-unioned box of the machine itself, which is what a plate is
+   * bolted to.
+   */
+  const candidatesByOwnership = mapped
+    .map((detection) => ({
+      ...detection,
+      containment: vehicleBox ? containedFraction(detection.box, vehicleBox) : 1,
+    }))
+    // Confidence is the tie-break, not the criterion.
+    .sort((a, b) => (b.containment - a.containment) || (b.confidence - a.confidence));
+
+  const best = candidatesByOwnership[0];
+
+  // With a known vehicle box, a plate mostly outside it is somebody else's. Reporting
+  // nothing is the correct answer; the padding exists for a plate at the very bottom edge
+  // of the box, not to adopt a neighbouring vehicle's.
+  if (vehicleBox && best.containment < MIN_PLATE_CONTAINMENT) return null;
+
+  const plateBox = best.box;
 
   const plateRegion = paddedRegion(plateBox, frameWidth, frameHeight, PLATE_CROP_PADDING);
   if (!plateRegion) return null;
@@ -366,6 +436,11 @@ async function findPlateCrop(
     native,
     plateWidthPx,
     detectionConfidence: best.confidence,
+    // How many plates were in the search region, and how much of the chosen one sits inside
+    // the vehicle. More than one plate means a neighbouring vehicle was in shot, which is
+    // the situation that produced a car's registration on a scooter's report.
+    platesInRegion: candidatesByOwnership.length,
+    containment: Number(best.containment.toFixed(3)),
     sharpness,
     // Both terms matter and neither alone is enough: a large blurred plate and a small
     // sharp one are both unreadable. The square root only damps the variance's very wide
@@ -417,10 +492,39 @@ export function consensus(
   }
 
   let winner: PlateReadResult[] | null = null;
+  // Counted, not just tracked, because a tie must not be resolved by iteration order.
+  let tiedWithWinner = 0;
   for (const group of groups.values()) {
-    if (!winner || group.length > winner.length) winner = group;
+    if (!winner || group.length > winner.length) {
+      winner = group;
+      tiedWithWinner = 1;
+    } else if (group.length === winner.length) {
+      tiedWithWinner += 1;
+    }
   }
   if (!winner) return { plate: null, agreement: 0, readIndex: null, unverified: null };
+
+  /**
+   * A tie is a refusal, not a coin toss.
+   *
+   * This replaced `group.length > winner.length` alone, which silently kept whichever
+   * equal-sized group happened to be encountered first — and `Map` iteration order is
+   * insertion order, so the answer was decided by which frame was read first. Real footage
+   * produced exactly that: two reads of `04CY2095` against two of `04CV2095`, one character
+   * apart, and the first group won on nothing but ordering.
+   *
+   * Two readings with equal support are two candidate vehicles. Picking either names one of
+   * them without evidence, which is the failure every rule in this file exists to prevent.
+   */
+  if (tiedWithWinner > 1) {
+    return {
+      plate: null,
+      agreement: winner.length,
+      readIndex: null,
+      unverified: winner.reduce((a, b) => ((b.confidence ?? 0) > (a.confidence ?? 0) ? b : a)).plate
+        ?? null,
+    };
+  }
 
   const bestRead = winner.reduce((a, b) => ((b.confidence ?? 0) > (a.confidence ?? 0) ? b : a));
 
@@ -616,6 +720,8 @@ export async function readPlateFromFrames(
         // capture (get closer, zoom), not the prompt.
         plateWidthPx: Math.round(candidate.plateWidthPx),
         detectionConfidence: Number(candidate.detectionConfidence.toFixed(3)),
+        platesInRegion: candidate.platesInRegion,
+        containment: candidate.containment,
         sharpness: Math.round(candidate.sharpness),
         cropBytes: candidate.crop.length,
         // Only the best candidate carries its image, to keep the stored row to roughly one

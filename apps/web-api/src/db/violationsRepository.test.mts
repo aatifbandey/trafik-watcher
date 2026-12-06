@@ -12,7 +12,7 @@ import {
   buildSummary,
   recordViolation,
 } from './violationsRepository.js';
-import { consensus } from '../services/plateReaderService.js';
+import { consensus, containedFraction } from '../services/plateReaderService.js';
 import { decideViolation } from '../services/analysisService.js';
 import { databaseConfigured, sslOption } from './pool.js';
 import type { ContentAnalysis } from '../services/analysisService.js';
@@ -135,6 +135,19 @@ check('a null elsewhere does not rescue a lone read',
   consensus([read(null, 0, false), read('AB 123', 0.8)]),
   { plate: null, agreement: 1, readIndex: null, unverified: 'AB 123' });
 
+// A tie must be refused, never resolved by iteration order. Real footage produced exactly
+// this: two reads of 04CY2095 against two of 04CV2095, one character apart.
+check('a 2-2 tie is refused, not decided by ordering',
+  consensus([read('AB 123', 0.9), read('AB 123', 0.8), read('AB 124', 0.7), read('AB 124', 0.6)]),
+  { plate: null, agreement: 2, readIndex: null, unverified: 'AB 123' });
+// Order must not change the outcome — the old code would have returned the first group.
+check('…and the reverse order gives the same refusal',
+  consensus([read('AB 124', 0.7), read('AB 124', 0.6), read('AB 123', 0.9), read('AB 123', 0.8)]),
+  { plate: null, agreement: 2, readIndex: null, unverified: 'AB 124' });
+check('a clear majority still wins over a tie-less runner-up',
+  consensus([read('AB 123', 0.8), read('AB 123', 0.9), read('AB 124', 0.95)]),
+  { plate: 'AB 123', agreement: 2, readIndex: 1, unverified: null });
+
 // The guard that matters: one character apart is two different vehicles.
 check('disagreement refused, best offered as unverified',
   consensus([read('AB 123', 0.9), read('AB 124', 0.9), read('AB 125', 0.9)]),
@@ -174,6 +187,24 @@ if (databaseConfigured()) {
   });
   check('hostile clientMeta returns null rather than throwing', hostile, null);
 }
+
+// A plate must belong to the vehicle that was chosen, not merely be near it. Real footage
+// put a car's registration on a scooter's report, because the car was inside the scooter's
+// padded search region and a car's plate wins on confidence every time.
+console.log('\ncontainedFraction (whose plate is it)');
+const vehicle: [number, number, number, number] = [100, 100, 200, 200];
+check('a plate fully inside the vehicle', containedFraction([120, 150, 180, 170], vehicle), 1);
+check('a plate entirely outside', containedFraction([300, 300, 360, 320], vehicle), 0);
+// The case that matters: a neighbouring vehicle's plate, caught by the search padding.
+check('a plate just outside the box is not this vehicle\'s',
+  containedFraction([210, 150, 270, 170], vehicle), 0);
+// Half in, half out — a plate protruding below a two-wheeler's bodywork looks like this.
+check('a plate straddling the bottom edge', containedFraction([120, 190, 180, 210], vehicle), 0.5);
+check('a degenerate plate box scores zero', containedFraction([120, 150, 120, 150], vehicle), 0);
+// Asymmetric by design: what matters is how much of the PLATE is inside the vehicle, not
+// how much of the vehicle the plate covers.
+truthy('a tiny plate inside a big vehicle is fully contained',
+  containedFraction([150, 150, 155, 152], vehicle) === 1);
 
 // The only place this codebase accuses anyone of an offence, and the place it got it wrong:
 // a parked motorcycle was reported for no-helmet because nothing asked whether anyone was
